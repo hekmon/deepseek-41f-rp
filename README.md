@@ -71,7 +71,7 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 
 Requests go to `-target`, and everything the proxy does not need to change travels untouched: your headers (including `Authorization`), query string, and every other body member. It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend.
 
-An unknown or missing `model` is answered with HTTP 400 and no request reaches the backend; the same goes for a reasoning effort value the proxy cannot read. A backend error comes back with the backend's own status code and text.
+On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize`; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text.
 
 ## Virtual Models
 
@@ -107,12 +107,12 @@ Pick a level and the proxy sends the number the backends understand:
 | `xhigh` | `84` |
 | `max` | `100` |
 
-A client may equally send a whole number between 1 and 100 as a string (`"7"`, `"100"`), which is passed through as that number. Anything else — an unknown name, `0`, `101`, `018`, a JSON number, a boolean, `null`, an array or an object — is refused with HTTP 400 and never reaches the backend.
+A client may equally send a whole number between 1 and 100 as a string (`"7"`, `"100"`), which is passed through as that number. Anything else — an unknown name, `0`, `101`, `018`, a JSON number, a boolean, `null`, an array or an object — is refused with HTTP 400 on the base model and never reaches the backend. On a fixed model the effort value your client sends is never read, so it is neither honoured nor refused.
 
 Where the value is read from:
 
 - **Chat Completions:** the top-level `reasoning_effort` member of the request.
-- **Responses:** the `effort` member of the request's `reasoning` object. Other members of that object are kept. A `reasoning` member that is present and is not an object is refused with HTTP 400.
+- **Responses:** the `effort` member of the request's `reasoning` object. Other members of that object are kept. A `reasoning` member that is absent or `null` is treated as an empty object; one that is present and is neither an object nor `null` is refused with HTTP 400.
 
 Both routes send the effort as the backend expects it and remove any effort or thinking member your client sent, so the effort your chosen model calls for is always the one applied. Every other `chat_template_kwargs` member you send is kept; a `chat_template_kwargs` that is present and neither an object nor `null` is refused with HTTP 400.
 
@@ -265,7 +265,7 @@ These are properties of the backends the proxy forwards to, not of the proxy. Th
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It takes `{"content": "..."}` and has no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt offers no chat-prompt token counting there either: its `/v1/messages/count_tokens` ignores effort and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It holds for the payloads measured (default, reasoning off, a low effort, an explicit numeric effort) but not for arbitrary messages, templates or other vLLM versions. Assistant reasoning is not rendered by that endpoint.
 - **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
-- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. Request bodies are capped at 100 MiB (HTTP 413 beyond that) and a single streamed SSE event at 10 MiB. SSE events must be delimited by LF blank lines, so a backend that uses CRLF is not covered. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
+- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A single streamed SSE event is capped at 10 MiB. SSE events must be delimited by LF blank lines, so a backend that uses CRLF is not covered. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
 
 ## Testing
 
