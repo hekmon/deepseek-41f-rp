@@ -36,12 +36,11 @@ func rewriteRequestURL(req *http.Request, target *url.URL) {
 	}
 	// The transport writes the escaped path, so the URL carries the joined spelling as
 	// its raw path and, for the code that reads the decoded one, the path it escapes to.
-	// Both spellings come from Go's own escaping, so the join holds no malformed escape
-	// and the unescape cannot fail.
-	if decoded, err := url.PathUnescape(joined); err == nil {
-		req.URL.Path = decoded
-		req.URL.RawPath = joined
-	}
+	// Both halves of the join were percent-escaped by Go's own escaping and path.Join
+	// cannot split a %XX sequence, so the join is a well-formed escaped path: the decoded
+	// path is always the one the join describes, never the client's own path left behind.
+	req.URL.RawPath = joined
+	req.URL.Path, _ = url.PathUnescape(joined)
 	targetQuery := target.RawQuery
 	if targetQuery == "" || req.URL.RawQuery == "" {
 		req.URL.RawQuery = targetQuery + req.URL.RawQuery
@@ -164,13 +163,18 @@ func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger)
 	return data, 0
 }
 
-// sendUpstream sends the materialised request body to the backend. On a transport error
-// it answers the client itself and returns nil: 502 when the connection was refused, 500
-// for any other transport error.
+// sendUpstream sends the materialised request body to the backend for the four fixed POST
+// routes, each of which the router matched against its one literal pattern. On a transport
+// error it answers the client itself and returns nil: 502 when the connection was refused,
+// 500 for any other transport error.
 func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, target *url.URL,
 	requestBody []byte, logger *slog.Logger) *http.Response {
 	ctx := r.Context()
 	outreq := r.Clone(ctx)
+	// The router matched the fixed pattern against the decoded path, so the decoded path is
+	// the route's own literal path whatever spelling the client sent: dropping the escaped
+	// spelling of it asks the backend for that literal path and nothing else.
+	outreq.URL.RawPath = ""
 	rewriteRequestURL(outreq, target)
 	stripHopByHopHeaders(outreq)
 	outreq.Body = io.NopCloser(bytes.NewReader(requestBody))

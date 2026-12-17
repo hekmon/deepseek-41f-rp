@@ -382,6 +382,136 @@ func TestHealthAndPassthrough(t *testing.T) {
 	})
 }
 
+// TestFixedRoutePaths covers the backend path of the five fixed routes: whatever
+// percent-encoding the client used to spell the request path, the router serves it with the
+// route's own handler and the backend is asked for the route's literal path. The catch-all,
+// which forwards a path as the client spelled it, is covered by TestHealthAndPassthrough.
+func TestFixedRoutePaths(t *testing.T) {
+	// swappedModel checks the completion handlers served the request: they replace the
+	// virtual model with the served one, which the catch-all would forward unchanged.
+	swappedModel := func(t *testing.T, proxy *testProxy, _ *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := proxy.sentBody(t)["model"]; got != testServedModel {
+			t.Errorf("model: want the served model %q from the route handler, got %v", testServedModel, got)
+		}
+	}
+	// listedModels checks the /v1/models handler served the request: it answers with the
+	// virtual models, which the catch-all would relay as they came.
+	listedModels := func(t *testing.T, _ *testProxy, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if _, present := modelsByID(t, rec.Body.String())[testPrefix]; !present {
+			t.Errorf("data: want the virtual model %q from the /v1/models handler, got %s",
+				testPrefix, rec.Body.String())
+		}
+	}
+
+	routes := []struct {
+		name      string
+		method    string
+		path      string
+		body      string
+		respond   func(http.ResponseWriter)
+		spellings []string
+		handled   func(t *testing.T, proxy *testProxy, rec *httptest.ResponseRecorder)
+	}{
+		{
+			name:      "chat completions",
+			method:    http.MethodPost,
+			path:      "/v1/chat/completions",
+			body:      `{"model":"` + testPrefix + `","messages":[]}`,
+			respond:   jsonResponder(http.StatusOK, `{"id":"1"}`, nil),
+			spellings: []string{"/v1/chat/completions", "/v1/chat/%63ompletions", "/v1/%63hat/completions"},
+			handled:   swappedModel,
+		},
+		{
+			name:      "responses",
+			method:    http.MethodPost,
+			path:      "/v1/responses",
+			body:      `{"model":"` + testPrefix + `","input":"hello"}`,
+			respond:   jsonResponder(http.StatusOK, `{"id":"1"}`, nil),
+			spellings: []string{"/v1/responses", "/v1/%72esponses", "/v1/respons%65s"},
+			handled:   swappedModel,
+		},
+		{
+			name:      "completions",
+			method:    http.MethodPost,
+			path:      "/v1/completions",
+			body:      `{"model":"` + testPrefix + `","prompt":"hello"}`,
+			respond:   jsonResponder(http.StatusOK, `{"id":"1"}`, nil),
+			spellings: []string{"/v1/completions", "/v1/%63ompletions", "/v1/completion%73"},
+			handled:   swappedModel,
+		},
+		{
+			name:      "tokenize",
+			method:    http.MethodPost,
+			path:      "/tokenize",
+			body:      `{"model":"` + testPrefix + `","messages":[]}`,
+			respond:   jsonResponder(http.StatusOK, `{"count":1}`, nil),
+			spellings: []string{"/tokenize", "/%74okenize", "/tokeniz%65"},
+			handled:   swappedModel,
+		},
+		{
+			name:      "models",
+			method:    http.MethodGet,
+			path:      "/v1/models",
+			respond:   jsonResponder(http.StatusOK, modelsBody(servedModelEntry()), nil),
+			spellings: []string{"/v1/models", "/v1/%6Dodels", "/v1/mode%6Cs"},
+			handled:   listedModels,
+		},
+	}
+
+	for _, route := range routes {
+		for _, spelling := range route.spellings {
+			t.Run(route.name+"/"+spelling, func(t *testing.T) {
+				backend := newTestBackend(t, route.respond)
+				proxy := newTestProxy(t, testConfig(), backend)
+				var requestBody io.Reader
+				if route.body != "" {
+					requestBody = strings.NewReader(route.body)
+				}
+				rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				received := backend.last(t)
+				if received.EscapedPath != route.path {
+					t.Errorf("backend path: want %q, got %q", route.path, received.EscapedPath)
+				}
+				if received.Path != route.path {
+					t.Errorf("backend decoded path: want %q, got %q", route.path, received.Path)
+				}
+				route.handled(t, proxy, rec)
+			})
+		}
+	}
+
+	t.Run("under a target base path", func(t *testing.T) {
+		for _, route := range routes {
+			spelling := route.spellings[len(route.spellings)-1]
+			t.Run(route.name+"/"+spelling, func(t *testing.T) {
+				backend := newTestBackend(t, route.respond)
+				proxy := newTestProxy(t, testConfig(), backend)
+				base, err := url.Parse(backend.server.URL + "/base")
+				if err != nil {
+					t.Fatalf("parse the fake backend URL: %v", err)
+				}
+				proxy.target = base
+				var requestBody io.Reader
+				if route.body != "" {
+					requestBody = strings.NewReader(route.body)
+				}
+				rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got, want := backend.last(t).EscapedPath, "/base"+route.path; got != want {
+					t.Errorf("backend path: want %q, got %q", want, got)
+				}
+			})
+		}
+	})
+}
+
 // repeatingReader yields size bytes of a filler byte without holding them in memory.
 type repeatingReader struct {
 	remaining int64

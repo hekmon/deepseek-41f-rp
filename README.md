@@ -17,7 +17,7 @@ This proxy is an **adaptation layer**. It sits directly in front of an inference
 - **No artificial timeouts:** LLM inference duration is inherently unpredictable. The proxy does not impose global request or response timeouts. Client disconnects cancel the request context, which propagates upstream immediately.
 - **Full body materialization:** Request bodies are read entirely into memory to allow JSON rewriting (100 MiB of body are accepted on `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions` and `POST /tokenize`, and a larger body is refused with HTTP 413). Non-streaming responses are also read in full to rewrite the model name and the reasoning fields. Streaming responses are processed incrementally (event by event, 10 MiB per event) and are not held in memory.
 - **Single-target only:** The proxy forwards to one backend. It is not a load balancer.
-- **Backend-agnostic:** The same mechanism works on vLLM and on Basalt: the reasonings the backends report in their payloads (`reasoning`/`reasoning_content`, the `models` key, `response.model`) drive the rewrites, so no backend flag is needed. Request paths are forwarded as they are—percent-encoding and a trailing slash included—except on `GET /v1/models`, which always asks the backend for its own `/v1/models`; `-target` is only the origin, plus the base path of its URL when it has one.
+- **Backend-agnostic:** The same mechanism works on vLLM and on Basalt: the reasonings the backends report in their payloads (`reasoning`/`reasoning_content`, the `models` key, `response.model`) drive the rewrites, so no backend flag is needed. Request paths are forwarded as they are—percent-encoding and a trailing slash included—except on the five fixed routes (`POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions`, `POST /tokenize` and `GET /v1/models`), which always ask the backend for their own literal path whatever percent-encoding the client spelled the request with; `-target` is only the origin, plus the base path of its URL when it has one.
 
 ## Core Functionality
 
@@ -126,6 +126,8 @@ A fixed model ignores the effort in the request entirely — a valid value, an i
 - **`GET /v1/models`**: the backend model list enriched with the virtual models.
 - **`GET /health`**: `{"status":"healthy"}`.
 - **All other paths**: forwarded to the backend with their method, path (percent-encoding and trailing slash preserved), query, headers and body unchanged—`Host` excepted, set to the `-target` host; the backend's status, headers and body come back unchanged.
+
+Each of the five fixed routes asks the backend for its own literal path — `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`, `/v1/models` — whatever percent-encoding the client used to spell the request path, with the base path of `-target` in front when it has one; only the catch-all forwards the path as the client spelled it.
 
 A request body that is not a single JSON object — including the JSON value `null` — is refused with HTTP 400 on the four JSON POST routes, before anything else is looked at. A missing, non-string or unknown `model` on `/v1/chat/completions`, `/v1/responses` or `/v1/completions` is refused with HTTP 400, and no request is made to the backend.
 
@@ -310,7 +312,7 @@ The server supports graceful shutdown with a 3-minute timeout to allow in-flight
 go vet ./... && go test -race ./...
 ```
 
-The unit suite is hermetic: the backend is an `httptest` server (or an HTTP transport) inside the test process, so it needs no network, no credentials and no backend. It covers configuration loading and validation, the virtual model registry, the model swap, the effort mapping and rejection rules, the effort member stripping, the sampling policy, the reasoning mirror, the response and stream rewrites, the request paths forwarded to the backend, the `/tokenize` and `/v1/models` transforms, the backend error relay, the body limit and the failure statuses, including a stream that fails after its status was sent.
+The unit suite is hermetic: the backend is an `httptest` server (or an HTTP transport) inside the test process, so it needs no network, no credentials and no backend. It covers configuration loading and validation, the virtual model registry, the model swap, the effort mapping and rejection rules, the effort member stripping, the sampling policy, the reasoning mirror, the response and stream rewrites, the request paths forwarded to the backend (the escaped spelling on the catch-all, the literal route path on the five fixed routes), the `/tokenize` and `/v1/models` transforms, the backend error relay, the body limit and the failure statuses, including a stream that fails after its status was sent.
 
 Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend and is gated on an environment variable:
 
