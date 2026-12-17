@@ -4,16 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/hekmon/deepseek-41f-rp/internal/version"
 
 	"github.com/hekmon/httplog/v3"
 )
@@ -84,13 +85,19 @@ func newHTTPClientFrom(defaultTransport http.RoundTripper) (*http.Client, error)
 }
 
 func main() {
-	// before anything inherits the environment it names the socket in
-	notifier := takeNotifySocket()
-	cfg, err := LoadConfig()
-	if err != nil {
-		printExitError(os.Stderr, fmt.Errorf("load config: %w", err))
+	if err := command(os.Stderr, os.LookupEnv).Run(context.Background(), os.Args); err != nil {
+		printExitError(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// runProxy serves the proxy configured by cfg, logging to logs, until ctx is done. The steps of
+// the startup run in order, a failure returning its error before anything tells systemd the proxy
+// is ready: the notifier is taken first, so that nothing started inherits NOTIFY_SOCKET, then the
+// logs open, the HTTP client and the listener are made, and the server serves.
+func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
+	// before anything inherits the environment it names the socket in
+	notifier := takeNotifySocket()
 
 	// Build the virtual model registry
 	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
@@ -98,7 +105,7 @@ func main() {
 
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
-	logger = slog.New(newLogHandler(os.Stderr, logLevel))
+	logger = slog.New(newLogHandler(logs, logLevel))
 	// Warn if COMPLETE log level is enabled
 	if cfg.LogLevel == COMPLETE_LEVEL {
 		logger.Warn("COMPLETE log level enabled - full request/response bodies will be logged, including potentially sensitive data",
@@ -107,8 +114,7 @@ func main() {
 	}
 	backendURL, err := url.Parse(cfg.Target)
 	if err != nil {
-		logger.Error("failed to parse backend URL", slog.Any("error", err))
-		os.Exit(1)
+		return fmt.Errorf("failed to parse the backend URL: %w", err)
 	}
 
 	// Define HTTP handlers and middleware
@@ -119,8 +125,7 @@ func main() {
 	// Create pooled HTTP client for forwarding requests
 	httpClient, err := newHTTPClient()
 	if err != nil {
-		logger.Error("failed to build the HTTP client", slog.Any("error", err))
-		os.Exit(1)
+		return fmt.Errorf("failed to build the HTTP client: %w", err)
 	}
 	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
 	// Client disconnect cancels the request context, which propagates to the upstream.
@@ -134,14 +139,12 @@ func main() {
 	// anything tells systemd the proxy is ready.
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port))
 	if err != nil {
-		logger.Error("failed to start HTTP server", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to start the HTTP server: %w", err)
 	}
-	signalStopCtx, signalStopCtxCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer signalStopCtxCancel()
 
 	// Start server
 	logger.Info("starting reverse proxy server",
+		slog.String("version", version.String()),
 		slog.String("listen", cfg.Listen),
 		slog.Int("port", cfg.Port),
 		slog.String("target", backendURL.String()),
@@ -152,10 +155,7 @@ func main() {
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	if err := serve(signalStopCtx, logger, listener, notifier, server, httplogger); err != nil {
-		logger.Error("failed to serve HTTP", "err", err)
-		os.Exit(1)
-	}
+	return serve(ctx, logger, listener, notifier, server, httplogger)
 }
 
 // serve serves the proxy on listener until ctx is done. It returns early if serving fails, the

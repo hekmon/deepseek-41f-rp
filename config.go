@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
 	"errors"
-	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"github.com/hekmon/deepseek-41f-rp/internal/version"
+
+	"github.com/urfave/cli/v3"
 )
 
 // COMPLETE is a log level more verbose than DEBUG for complete request/response dumps
@@ -64,51 +71,142 @@ func LoadConfig() (Config, error) {
 	return loadConfig(os.Args[1:], os.LookupEnv)
 }
 
-// loadConfig parses args and the environment into a Config. Every call builds its own
-// flag set, so a process (or a test) can load a configuration more than once.
-func loadConfig(args []string, getenv func(string) (string, bool)) (Config, error) {
-	var cfg Config
-
-	flags := flag.NewFlagSet("deepseek-41f-rp", flag.ContinueOnError)
-	listen := flags.String("listen", "0.0.0.0", "IP address to listen on")
-	port := flags.Int("port", 9000, "Port to listen on")
-	target := flags.String("target", "http://127.0.0.1:8000", "Backend target, default is for a local vLLM")
-	loglevel := flags.String("loglevel", slog.LevelInfo.String(), "Log level (COMPLETE, DEBUG, INFO, WARN, ERROR)")
-	servedModel := flags.String("served-model", "", "Name of the served model")
-	enableExtended := flags.Bool("enable-extended-models", false,
-		"Expose the extended virtual models: <prefix>-instruct and <prefix>-thinking-<level> for every effort level")
-	enforceSampling := flags.Bool("enforce-sampling-params", false,
-		"Always set temperature and top_p to 1.0, even when the client sent its own values")
-	chatReasoningEffort := flags.Bool("chat-reasoning-effort", false,
-		"Send the chat template's own reasoning_effort value for reasoning off instead of the value inference servers accept")
-	virtualModelPrefix := flags.String("virtual-model-prefix", "deepseek41f",
-		"Prefix for virtual model names exposed by the proxy")
-
-	if err := flags.Parse(args); err != nil {
-		return cfg, err
+// configFlags returns the flags of the command line of the proxy. A new set at each call: a flag
+// keeps the value it was given on the last run. Each flag is given once, as the last value
+// silently winning would hide a mistake in a copied command line.
+func configFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:     "listen",
+			OnlyOnce: true,
+			Value:    "0.0.0.0",
+			Usage:    "the IP address to listen on",
+		},
+		&cli.IntFlag{
+			Name:     "port",
+			OnlyOnce: true,
+			Value:    9000,
+			Usage:    "the port to listen on, between 1 and 65535",
+		},
+		&cli.StringFlag{
+			Name:     "target",
+			OnlyOnce: true,
+			Value:    "http://127.0.0.1:8000",
+			Usage:    "the backend to forward requests to, the default being a local vLLM; a path in this URL prefixes every forwarded path",
+		},
+		&cli.StringFlag{
+			Name:     "loglevel",
+			OnlyOnce: true,
+			Value:    slog.LevelInfo.String(),
+			Usage:    "the minimum level of the logs: COMPLETE, DEBUG, INFO, WARN or ERROR",
+		},
+		&cli.StringFlag{
+			Name:     "served-model",
+			OnlyOnce: true,
+			Usage:    "the name of the model the backend serves, which the proxy forwards as",
+		},
+		&cli.StringFlag{
+			Name:     "virtual-model-prefix",
+			OnlyOnce: true,
+			Value:    "deepseek41f",
+			Usage:    "the prefix of the virtual model names the proxy exposes",
+		},
+		&cli.BoolFlag{
+			Name:     "enable-extended-models",
+			OnlyOnce: true,
+			Usage:    "also expose the preset models on top of the base one: <prefix>-instruct and <prefix>-thinking-<level> for every effort level",
+		},
+		&cli.BoolFlag{
+			Name:     "enforce-sampling-params",
+			OnlyOnce: true,
+			Usage:    "always set temperature and top_p to 1.0, even when the client sent its own values",
+		},
+		&cli.BoolFlag{
+			Name:     "chat-reasoning-effort",
+			OnlyOnce: true,
+			Usage:    "ask for reasoning off with the chat template's own value instead of the one inference servers accept",
+		},
 	}
+}
 
-	cfg.Listen = getEnvOrFlag(*listen, "DEEPSEEK41F_RP_LISTEN", getenv)
-	cfg.Target = getEnvOrFlag(*target, "DEEPSEEK41F_RP_TARGET", getenv)
-	cfg.LogLevel = getEnvOrFlag(*loglevel, "DEEPSEEK41F_RP_LOGLEVEL", getenv)
-	cfg.ServedModelName = getEnvOrFlag(*servedModel, "DEEPSEEK41F_RP_SERVED_MODEL_NAME", getenv)
-	cfg.VirtualModelPrefix = getEnvOrFlag(*virtualModelPrefix, "DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX", getenv)
+// configFromCommand returns the configuration the flags of cmd and the environment give: a set
+// environment variable wins over its flag, an integer or boolean variable that is empty or
+// unparseable is an error, and the configuration is validated before it is returned.
+func configFromCommand(cmd *cli.Command, getenv func(string) (string, bool)) (Config, error) {
+	var cfg Config
+	cfg.Listen = getEnvOrFlag(cmd.String("listen"), "DEEPSEEK41F_RP_LISTEN", getenv)
+	cfg.Target = getEnvOrFlag(cmd.String("target"), "DEEPSEEK41F_RP_TARGET", getenv)
+	cfg.LogLevel = getEnvOrFlag(cmd.String("loglevel"), "DEEPSEEK41F_RP_LOGLEVEL", getenv)
+	cfg.ServedModelName = getEnvOrFlag(cmd.String("served-model"), "DEEPSEEK41F_RP_SERVED_MODEL_NAME", getenv)
+	cfg.VirtualModelPrefix = getEnvOrFlag(cmd.String("virtual-model-prefix"), "DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX", getenv)
 
 	var err error
-	if cfg.Port, err = getEnvOrFlagInt(*port, "DEEPSEEK41F_RP_PORT", getenv); err != nil {
+	if cfg.Port, err = getEnvOrFlagInt(cmd.Int("port"), "DEEPSEEK41F_RP_PORT", getenv); err != nil {
 		return cfg, err
 	}
-	if cfg.EnableExtendedModels, err = getEnvOrFlagBool(*enableExtended, "DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS", getenv); err != nil {
+	if cfg.EnableExtendedModels, err = getEnvOrFlagBool(cmd.Bool("enable-extended-models"), "DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS", getenv); err != nil {
 		return cfg, err
 	}
-	if cfg.EnforceSamplingParams, err = getEnvOrFlagBool(*enforceSampling, "DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS", getenv); err != nil {
+	if cfg.EnforceSamplingParams, err = getEnvOrFlagBool(cmd.Bool("enforce-sampling-params"), "DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS", getenv); err != nil {
 		return cfg, err
 	}
-	if cfg.ChatReasoningEffort, err = getEnvOrFlagBool(*chatReasoningEffort, "DEEPSEEK41F_RP_CHAT_REASONING_EFFORT", getenv); err != nil {
+	if cfg.ChatReasoningEffort, err = getEnvOrFlagBool(cmd.Bool("chat-reasoning-effort"), "DEEPSEEK41F_RP_CHAT_REASONING_EFFORT", getenv); err != nil {
 		return cfg, err
 	}
 
 	return cfg, cfg.Validate()
+}
+
+// loadConfig parses args and the environment into a Config. Every call builds its own command,
+// so a process (or a test) can load a configuration more than once.
+func loadConfig(args []string, getenv func(string) (string, bool)) (Config, error) {
+	var cfg Config
+	loaded := false
+	cmd := &cli.Command{
+		Name:    "deepseek-41f-rp",
+		Version: version.String(),
+		Flags:   configFlags(),
+		// a configuration loading shows nothing: it only gives a Config or an error, and what
+		// shows the help and the errors to a person is command()
+		Writer:    io.Discard,
+		ErrWriter: io.Discard,
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			var err error
+			if cfg, err = configFromCommand(cmd, getenv); err != nil {
+				return err
+			}
+			loaded = true
+			return nil
+		},
+	}
+	if err := cmd.Run(context.Background(), append([]string{"deepseek-41f-rp"}, args...)); err != nil {
+		return Config{}, err
+	}
+	if !loaded {
+		// --help or --version was asked: urfave/cli answers it and returns without an Action
+		return Config{}, errors.New("no configuration on this command line: it asked for the help or the version")
+	}
+	return cfg, nil
+}
+
+// command returns the command line of the proxy, logging to logs, and reading the environment
+// through getenv. A new one at each call: a command keeps the state of its last run.
+func command(logs io.Writer, getenv func(string) (string, bool)) *cli.Command {
+	return &cli.Command{
+		Name:    "deepseek-41f-rp",
+		Usage:   "proxy an OpenAI-compatible client to DeepSeek v4.1 Flash, spreading reasoning efforts across the model's scale",
+		Version: version.String(),
+		Flags:   configFlags(),
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			cfg, err := configFromCommand(cmd, getenv)
+			if err != nil {
+				return fmt.Errorf("load config: %w", err)
+			}
+			ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+			return runProxy(ctx, logs, cfg)
+		},
+	}
 }
 
 // getEnvOrFlag returns the environment value when the variable is set, the flag value

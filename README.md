@@ -6,7 +6,7 @@ DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial
 
 **deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
 
-Optionally, `-enable-extended-models` also publishes the effort levels and the non-reasoning model as preset model names (`<prefix>-thinking-<level>` and `<prefix>-instruct`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
+Optionally, `--enable-extended-models` also publishes the effort levels and the non-reasoning model as preset model names (`<prefix>-thinking-<level>` and `<prefix>-instruct`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
 
 ## Scope
 
@@ -24,9 +24,9 @@ go build -o deepseek-41f-rp .
 
 ```bash
 ./deepseek-41f-rp \
-  -target "http://127.0.0.1:8000" \
-  -served-model "deepseek-ai/DeepSeek-V4.1-Flash" \
-  -virtual-model-prefix "deepseek41f"
+  --target "http://127.0.0.1:8000" \
+  --served-model "deepseek-ai/DeepSeek-V4.1-Flash" \
+  --virtual-model-prefix "deepseek41f"
 ```
 
 Or using environment variables:
@@ -37,25 +37,27 @@ export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
 ./deepseek-41f-rp
 ```
 
-Point your client at the proxy root `http://localhost:9000`: the OpenAI-compatible endpoints live under `/v1`, so an OpenAI SDK's `base_url` is `http://localhost:9000/v1` (the SDK appends `/chat/completions`), while `/tokenize` and `/health` are served at the root, as on vLLM. Use the base model `<prefix>`; add `-enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
+Point your client at the proxy root `http://localhost:9000`: the OpenAI-compatible endpoints live under `/v1`, so an OpenAI SDK's `base_url` is `http://localhost:9000/v1` (the SDK appends `/chat/completions`), while `/tokenize` and `/health` are served at the root, as on vLLM. Use the base model `<prefix>`; add `--enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
+
+Run it with `--help` (or `-h`) to list the options, and with `--version` (or `-v`) to print the version of the build: the module version Go records in the binary, the Go version it was built with and the platform (`os/arch`). Neither starts the proxy.
 
 ## Configuration
 
-Configure the proxy with command-line flags or environment variables. A set environment variable always wins over the flag value: `-served-model` reads `DEEPSEEK41F_RP_SERVED_MODEL_NAME`, every other flag reads `DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>`. An environment variable set to the empty string overrides a string flag with the empty string, while an empty or unparseable value for an integer or boolean flag stops the proxy at startup.
+Configure the proxy with command-line flags or environment variables. A set environment variable always wins over the flag value: `--served-model` reads `DEEPSEEK41F_RP_SERVED_MODEL_NAME`, every other flag reads `DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>`. An environment variable set to the empty string overrides a string flag with the empty string, while an empty or unparseable value for an integer or boolean flag stops the proxy at startup.
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
-| `-listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
-| `-port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on (1–65535) |
-| `-target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend address; a path in this URL prefixes every forwarded path |
-| `-loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
-| `-served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name the proxy forwards as |
-| `-virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for the virtual model names |
-| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Optional preset models: also expose `<prefix>-instruct` and the six `<prefix>-thinking-<level>` names, which pick the effort by model name for clients that cannot send one |
-| `-enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: fill only the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
-| `-chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: ask for reasoning off with `none`. `true`: use the chat template's own value `chat` |
+| `--listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
+| `--port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on (1–65535) |
+| `--target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend address; a path in this URL prefixes every forwarded path |
+| `--loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
+| `--served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name the proxy forwards as |
+| `--virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for the virtual model names |
+| `--enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Optional preset models: also expose `<prefix>-instruct` and the six `<prefix>-thinking-<level>` names, which pick the effort by model name for clients that cannot send one |
+| `--enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: fill only the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
+| `--chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: ask for reasoning off with `none`. `true`: use the chat template's own value `chat` |
 
-The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, or with a port outside 1–65535.
+The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, or with a port outside 1–65535. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
 
 ## Endpoints
 
@@ -69,17 +71,17 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 | `GET /health` | `{"status":"healthy"}` |
 | any other path | Forwarded to the backend unchanged |
 
-Requests go to `-target`, and everything the proxy does not need to change travels untouched: your headers (including `Authorization`), query string, and every other body member. It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend.
+Requests go to `--target`, and everything the proxy does not need to change travels untouched: your headers (including `Authorization`), query string, and every other body member. It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend.
 
 On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text.
 
 ## Virtual Models
 
-The prefix (`deepseek41f`) is customizable with `-virtual-model-prefix` to tell deployments apart.
+The prefix (`deepseek41f`) is customizable with `--virtual-model-prefix` to tell deployments apart.
 
 The base model `<prefix>` does the real work: it takes the reasoning effort from the request — the whole ladder, `none` or `chat` for off, or any whole number from 1 to 100 — so nothing has to be enabled for it.
 
-The table below lists the base model `<prefix>` alongside the preset models that `-enable-extended-models` adds, the optional shortcut for clients that cannot send a reasoning effort at all. Each preset model has its effort fixed in its name, so selecting the model is enough:
+The table below lists the base model `<prefix>` alongside the preset models that `--enable-extended-models` adds, the optional shortcut for clients that cannot send a reasoning effort at all. Each preset model has its effort fixed in its name, so selecting the model is enough:
 
 | Model | Reasoning effort used |
 |-------|-----------------------|
@@ -92,7 +94,7 @@ The table below lists the base model `<prefix>` alongside the preset models that
 | `<prefix>-thinking-xhigh` | `xhigh` |
 | `<prefix>-thinking-max` | `max` |
 
-With `-enable-extended-models=false` only the base model `<prefix>` is served. With `-enable-extended-models=true` all eight are.
+With `--enable-extended-models=false` only the base model `<prefix>` is served. With `--enable-extended-models=true` all eight are.
 
 Preset models are not aimed at clients that already let you pick a reasoning effort. They are a bridge for the background or secondary ones that cannot send one — a fast model an editor uses for conversation titles or commit messages, or a memory/dreaming backend making calls of its own — where naming the model is the only lever available. You may not need them at all.
 
@@ -124,13 +126,13 @@ Both routes send the effort as the backend expects it and remove any effort or t
 
 ### Reasoning off
 
-Ask for reasoning off with `none` or `chat`, either as the effort value or, with the preset models enabled, by selecting `<prefix>-instruct`. By default the proxy tells the backend `none`. With `-chat-reasoning-effort` it sends the chat template's own `chat` value instead — check [Known Backend Limitations](#known-backend-limitations) before turning it on, because the backends tested reject it.
+Ask for reasoning off with `none` or `chat`, either as the effort value or, with the preset models enabled, by selecting `<prefix>-instruct`. By default the proxy tells the backend `none`. With `--chat-reasoning-effort` it sends the chat template's own `chat` value instead — check [Known Backend Limitations](#known-backend-limitations) before turning it on, because the backends tested reject it.
 
 ## Sampling Parameters
 
 DeepSeek v4.1 Flash's recommended sampling values are `temperature` 1.0 and `top_p` 1.0 — the same in every reasoning mode, thinking and instruct alike. That is why the proxy applies them to every virtual model on Chat Completions and Responses.
 
-| `-enforce-sampling-params` | Behaviour |
+| `--enforce-sampling-params` | Behaviour |
 |----------------------------|-----------|
 | `false` (default) | set `temperature` and `top_p` to 1.0 only when the client omitted them |
 | `true` | always set both to 1.0, overriding any value the client sent |
@@ -151,7 +153,7 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 ## `/v1/models`
 
-The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `-enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502.
+The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502.
 
 ## Token Counting
 
@@ -177,7 +179,7 @@ Omit `reasoning_effort` for the midpoint (`50`). Send `reasoning_effort="none"` 
 
 ### Preset model (the effort is chosen by the model name)
 
-For a background or secondary client that cannot send a reasoning effort at all — an editor's fast model for conversation titles or commit messages, a memory backend making calls of its own — enable `-enable-extended-models` and name the model instead. Any value the client sends is ignored:
+For a background or secondary client that cannot send a reasoning effort at all — an editor's fast model for conversation titles or commit messages, a memory backend making calls of its own — enable `--enable-extended-models` and name the model instead. Any value the client sends is ignored:
 
 ```python
 completion = client.chat.completions.create(
@@ -243,7 +245,7 @@ After=network.target
 Type=notify
 User=deepseek-41f-rp
 Group=deepseek-41f-rp
-ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "deepseek-ai/DeepSeek-V4.1-Flash" -virtual-model-prefix "deepseek41f"
+ExecStart=/usr/local/bin/deepseek-41f-rp --served-model "deepseek-ai/DeepSeek-V4.1-Flash" --virtual-model-prefix "deepseek41f"
 Restart=on-failure
 Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
 TimeoutStopSec=180
@@ -270,7 +272,7 @@ These are properties of the backends the proxy forwards to, not of the proxy. Th
 
 - **`/v1/completions` is raw continuation on both backends.** There is no chat template and no reasoning channel: no think-tag delimiters, no reasoning member in the response, no reasoning breakdown in `usage`. Effort values such as `none`, `50` or a bogus one all return HTTP 200 with an unchanged envelope. Output may ramble, repeat or even be empty. Prompt arrays are accepted by vLLM and rejected by Basalt with HTTP 400.
 - **vLLM 0.35 rejects the numeric effort values on `/v1/responses` with HTTP 400.** That schema only accepts the seven names `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, so the numbers the proxy sends for the ladder levels — and any client integer effort — fail validation there. On that build `/v1/responses` answers HTTP 400 unless reasoning is off: only the off value `none` passes (`chat` is rejected too). The proxy keeps sending the numbers, so the endpoint works unchanged on a backend that accepts them. Basalt's `/v1/responses` accepts the whole ladder.
-- **The `chat` off value is rejected by both backends.** With `-chat-reasoning-effort` on, the value every endpoint tested refuses comes back as HTTP 400 (and HTTP 500 in one vLLM case). Leave the option off unless your backend accepts the chat template's own value.
+- **The `chat` off value is rejected by both backends.** With `--chat-reasoning-effort` on, the value every endpoint tested refuses comes back as HTTP 400 (and HTTP 500 in one vLLM case). Leave the option off unless your backend accepts the chat template's own value.
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It takes `{"content": "..."}` and has no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt offers no chat-prompt token counting there either: its `/v1/messages/count_tokens` ignores effort and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It holds for the payloads measured (default, reasoning off, a low effort, an explicit numeric effort) but not for arbitrary messages, templates or other vLLM versions. Assistant reasoning is not rendered by that endpoint.
 - **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
