@@ -83,7 +83,7 @@ The table below lists the base model `<prefix>` alongside the preset models that
 
 | Model | Reasoning effort used |
 |-------|-----------------------|
-| `<prefix>` | From the request (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses); `medium` when the request carries none; off when the request asks for reasoning off |
+| `<prefix>` | From the request (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses); `medium` when the request doesn't send one; off when the request asks for reasoning off |
 | `<prefix>-instruct` | Off, whatever the request asked for |
 | `<prefix>-thinking-minimal` | `minimal` |
 | `<prefix>-thinking-low` | `low` |
@@ -108,7 +108,7 @@ Pick a level and the proxy sends the number the backends understand:
 |-------|-------------|
 | `minimal` | `18` |
 | `low` | `27` |
-| `medium` | `50` (also the default when you send none) |
+| `medium` | `50` (also the default when you don't send one) |
 | `high` | `61` |
 | `xhigh` | `84` |
 | `max` | `100` |
