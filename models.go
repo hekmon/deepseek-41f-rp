@@ -60,16 +60,17 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 			return
 		}
 
-		// Get original data array
-		data, isArray := modelsResp["data"].([]any)
-		if !isArray || len(data) == 0 {
-			logger.Warn("no models in backend response, relaying it as it is")
+		// Pick the reference list: the backend models array when it has one, otherwise its
+		// data array. Without a reference list there is no served entry to clone.
+		referenceList := referenceListOf(modelsResp)
+		if len(referenceList) == 0 {
+			logger.Warn("no reference list in backend response, relaying it as it is")
 			relayBody(w, resp, body, logger)
 			return
 		}
 
-		// Find the served model in the backend data array (the backend can serve several)
-		servedModel, found := findServedModel(data, cfg.ServedModelName)
+		// Find the served model in the reference list (the backend can serve several)
+		servedModel, found := findServedModel(referenceList, cfg.ServedModelName)
 		if !found {
 			logger.Error("backend is not serving expected model",
 				slog.String("expected", cfg.ServedModelName),
@@ -106,6 +107,19 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		relayBody(w, resp, enrichedBody, logger)
 		logger.Info("enriched /v1/models response with virtual models", slog.Int("count", len(virtualModels)))
 	}
+}
+
+// referenceListOf returns the backend model list the served model's entry is read from:
+// the models member when it is a JSON array, otherwise the data member when it is a JSON
+// array. A body with neither has no reference list, and a body whose first array member is
+// empty has an empty one.
+func referenceListOf(modelsResp map[string]any) []any {
+	for _, member := range []string{"models", "data"} {
+		if entries, isArray := modelsResp[member].([]any); isArray {
+			return entries
+		}
+	}
+	return nil
 }
 
 // findServedModel returns the backend entry whose id is the served model name.

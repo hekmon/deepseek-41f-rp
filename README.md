@@ -156,6 +156,8 @@ Only those two members are ever written, on `/v1/chat/completions` and `/v1/resp
 
 The proxy fetches `GET /v1/models` from the backend and exposes one entry per virtual model in `data`. Each entry is a clone of the served model's entry with its `id` set to the virtual model name; every other member is copied verbatim, and every other top-level member of the backend body is left as it was.
 
+The served model's entry is read from the backend's **reference list**: its top-level `models` member when that member is a JSON array (as Basalt lists them), and otherwise its `data` member when that member is a JSON array. A body with neither has no reference list.
+
 When the served model's entry carries a JSON object `reasoning`, that object is adapted per model class:
 
 | Entry | `reasoning` |
@@ -164,9 +166,9 @@ When the served model's entry carries a JSON object `reasoning`, that object is 
 | `<prefix>-instruct` | the `reasoning` member is removed |
 | `<prefix>-thinking-<level>` | `supported_efforts` = `[<level>]`, `default_effort` = `<level>`, other members preserved |
 
-The proxy only corrects what the backend sends: when the served entry has no `reasoning` member, no entry gains one, and a `reasoning` member that is not a JSON object is copied unchanged. A backend that also lists its models under a top-level `models` member keeps a copy of the adapted list there; a backend without that member gets none.
+The proxy only corrects what the backend sends: when the served entry has no `reasoning` member, no entry gains one, and a `reasoning` member that is not a JSON object is copied unchanged. A backend that lists its models under a top-level `models` member — as Basalt does — has that `models` member in the proxy response rewritten to equal `data`, the virtual model entries, so both keys list the same models; this holds whatever the backend put in `models`, including a body with a `models` member and no `data` member or an empty `data` array, which is enriched from `models`. A backend without a `models` member gets none.
 
-Edge cases: a backend body with no `data` member, an empty `data` array, or a `data` member that is not an array is relayed unchanged with the backend's status code. A backend `data` list that does not contain the `-served-model` entry is answered with HTTP 502. A success body that is not a JSON object (non-JSON text, an array, `null`) is answered with HTTP 500. Entry order is unspecified, and metadata members are cloned without any normalization (`max_model_len` from vLLM, `context_length`/`basalt`/`kv` from Basalt).
+Edge cases: a backend body with no reference list, or an empty reference list, is relayed unchanged with the backend's status code — that covers a body with neither a `models` nor a `data` member, a non-array `models` with no array `data`, an empty `models` array, an empty `data` array, and a `data` member that is not an array when there is no `models` array. A reference list that does not contain the `-served-model` entry is answered with HTTP 502. A success body that is not a JSON object (non-JSON text, an array, `null`) is answered with HTTP 500. Entry order is unspecified, and metadata members are cloned without any normalization (`max_model_len` from vLLM, `context_length`/`basalt`/`kv` from Basalt).
 
 ## Known Backend Limitations
 
