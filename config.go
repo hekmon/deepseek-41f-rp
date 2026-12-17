@@ -151,7 +151,7 @@ func LoadConfig() (Config, error) {
 	autoSamplingParams := flag.String("auto-sampling-params", "", "Sampling parameters policy for the auto model (defaults to -sampling-params)")
 	autoPreserveThinking := flag.Bool("auto-preserve-thinking", true, "Preserve historical thinking content in the auto model, matching the Qwen 3.8 template default and keeping the prompt prefix cacheable (set to false for compact context)")
 	enforceSampling := flag.Bool("enforce-sampling-params", false, "Deprecated: enforce sampling parameters, overriding client-provided values (use -sampling-params=enforce)")
-	virtualModelPrefix := flag.String("virtual-model-prefix", "qwen38", "Prefix for virtual model names exposed by the proxy")
+	virtualModelPrefix := flag.String("virtual-model-prefix", "deepseek41f", "Prefix for virtual model names exposed by the proxy")
 	noInstruct := flag.Bool("no-instruct", false, "Disable the instruct virtual model (for models that do not support instruct mode)")
 
 	flag.Parse()
@@ -162,44 +162,44 @@ func LoadConfig() (Config, error) {
 	flag.Visit(func(f *flag.Flag) {
 		explicitFlags[f.Name] = true
 	})
-	_, samplingEnvSet := os.LookupEnv("QWEN38RP_SAMPLING_PARAMS")
-	_, legacyEnvSet := os.LookupEnv("QWEN38RP_ENFORCE_SAMPLING_PARAMS")
+	_, samplingEnvSet := os.LookupEnv("DEEPSEEK41F_RP_SAMPLING_PARAMS")
+	_, legacyEnvSet := os.LookupEnv("DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS")
 	samplingExplicit := explicitFlags["sampling-params"] || samplingEnvSet
 	legacyExplicit := explicitFlags["enforce-sampling-params"] || legacyEnvSet
 
-	cfg.Listen = getEnvOrFlag(*listen, "QWEN38RP_LISTEN")
-	cfg.Target = getEnvOrFlag(*target, "QWEN38RP_TARGET")
-	cfg.LogLevel = getEnvOrFlag(*loglevel, "QWEN38RP_LOGLEVEL")
-	cfg.ServedModelName = getEnvOrFlag(*servedModel, "QWEN38RP_SERVED_MODEL_NAME")
+	cfg.Listen = getEnvOrFlag(*listen, "DEEPSEEK41F_RP_LISTEN")
+	cfg.Target = getEnvOrFlag(*target, "DEEPSEEK41F_RP_TARGET")
+	cfg.LogLevel = getEnvOrFlag(*loglevel, "DEEPSEEK41F_RP_LOGLEVEL")
+	cfg.ServedModelName = getEnvOrFlag(*servedModel, "DEEPSEEK41F_RP_SERVED_MODEL_NAME")
 
 	var err error
-	cfg.Port, err = getEnvOrFlagInt(*port, "QWEN38RP_PORT")
+	cfg.Port, err = getEnvOrFlagInt(*port, "DEEPSEEK41F_RP_PORT")
 	if err != nil {
 		return cfg, err
 	}
-	cfg.EnableExtendedModels, err = getEnvOrFlagBool(*enableExtended, "QWEN38RP_ENABLE_EXTENDED_MODELS")
+	cfg.EnableExtendedModels, err = getEnvOrFlagBool(*enableExtended, "DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS")
 	if err != nil {
 		return cfg, err
 	}
-	cfg.EnableAutoModel, err = getEnvOrFlagBool(*enableAuto, "QWEN38RP_ENABLE_AUTO_MODEL")
+	cfg.EnableAutoModel, err = getEnvOrFlagBool(*enableAuto, "DEEPSEEK41F_RP_ENABLE_AUTO_MODEL")
 	if err != nil {
 		return cfg, err
 	}
-	legacyEnforce, err := getEnvOrFlagBool(*enforceSampling, "QWEN38RP_ENFORCE_SAMPLING_PARAMS")
+	legacyEnforce, err := getEnvOrFlagBool(*enforceSampling, "DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS")
 	if err != nil {
 		return cfg, err
 	}
 	if samplingExplicit && legacyExplicit {
-		log.Printf("WARN both -sampling-params/QWEN38RP_SAMPLING_PARAMS and -enforce-sampling-params/QWEN38RP_ENFORCE_SAMPLING_PARAMS are set, the former wins")
+		log.Printf("WARN both -sampling-params/DEEPSEEK41F_RP_SAMPLING_PARAMS and -enforce-sampling-params/DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS are set, the former wins")
 	}
 	globalPolicy, err := resolveSamplingParams(
-		getEnvOrFlag(*samplingParams, "QWEN38RP_SAMPLING_PARAMS"), samplingExplicit, legacyEnforce,
+		getEnvOrFlag(*samplingParams, "DEEPSEEK41F_RP_SAMPLING_PARAMS"), samplingExplicit, legacyEnforce,
 	)
 	if err != nil {
 		return cfg, err
 	}
 	cfg.SamplingParams = string(globalPolicy)
-	cfg.AutoSamplingParams = strings.TrimSpace(getEnvOrFlag(*autoSamplingParams, "QWEN38RP_AUTO_SAMPLING_PARAMS"))
+	cfg.AutoSamplingParams = strings.TrimSpace(getEnvOrFlag(*autoSamplingParams, "DEEPSEEK41F_RP_AUTO_SAMPLING_PARAMS"))
 	if cfg.AutoSamplingParams == "" {
 		cfg.AutoSamplingParams = cfg.SamplingParams
 	}
@@ -208,12 +208,12 @@ func LoadConfig() (Config, error) {
 		return cfg, err
 	}
 	cfg.AutoSamplingParams = string(autoPolicy)
-	cfg.AutoPreserveThinking, err = getEnvOrFlagBool(*autoPreserveThinking, "QWEN38RP_AUTO_PRESERVE_THINKING")
+	cfg.AutoPreserveThinking, err = getEnvOrFlagBool(*autoPreserveThinking, "DEEPSEEK41F_RP_AUTO_PRESERVE_THINKING")
 	if err != nil {
 		return cfg, err
 	}
-	cfg.VirtualModelPrefix = getEnvOrFlag(*virtualModelPrefix, "QWEN38RP_VIRTUAL_MODEL_PREFIX")
-	cfg.NoInstruct, err = getEnvOrFlagBool(*noInstruct, "QWEN38RP_NO_INSTRUCT")
+	cfg.VirtualModelPrefix = getEnvOrFlag(*virtualModelPrefix, "DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX")
+	cfg.NoInstruct, err = getEnvOrFlagBool(*noInstruct, "DEEPSEEK41F_RP_NO_INSTRUCT")
 	if err != nil {
 		return cfg, err
 	}

@@ -1,10 +1,10 @@
-# Qwen 3.8 Reverse Proxy
+# DeepSeek 4.1 Flash Reverse Proxy
 
 Use every official Qwen 3.8 mode — **without changing your OpenAI clients**.
 
 Qwen 3.8 natively supports several runtime modes (instruct, thinking, preserve thinking) and three reasoning effort levels. Activating them requires sending vendor-specific parameters such as `chat_template_kwargs`, which most standard OpenAI clients do not expose.
 
-**qwen38-rp** is a lightweight HTTP reverse proxy designed specifically to sit **in front of a vLLM backend serving Qwen 3.8**. It exposes each official Qwen 3.8 mode as a distinct virtual model name. Your client simply picks the model — the proxy automatically injects the correct `chat_template_kwargs`, sampling parameters, and reasoning effort required by the backend.
+**deepseek-41f-rp** is a lightweight HTTP reverse proxy designed specifically to sit **in front of a vLLM backend serving Qwen 3.8**. It exposes each official Qwen 3.8 mode as a distinct virtual model name. Your client simply picks the model — the proxy automatically injects the correct `chat_template_kwargs`, sampling parameters, and reasoning effort required by the backend.
 
 ## Scope
 
@@ -24,15 +24,15 @@ This proxy's primary purpose is to:
 
 1. **Expose Qwen 3.8's official modes as virtual model names**, so no client-side change is required:
    - **Auto model** (enabled via `-enable-auto-model`):
-     - `qwen38-auto` — derives the mode (and its sampling defaults) from the request, for clients that can only express `reasoning_effort`
+     - `deepseek41f-auto` — derives the mode (and its sampling defaults) from the request, for clients that can only express `reasoning_effort`
    - **Up to 3 base models** (instruct can be disabled via `-no-instruct`):
-     - `qwen38-instruct` — Native instruct mode (no reasoning)
-     - `qwen38-thinking` — Native thinking mode, `reasoning_effort` controllable by the client
-     - `qwen38-thinking-preserve` — Native thinking mode with historical thinking preservation, `reasoning_effort` controllable by the client
+     - `deepseek41f-instruct` — Native instruct mode (no reasoning)
+     - `deepseek41f-thinking` — Native thinking mode, `reasoning_effort` controllable by the client
+     - `deepseek41f-thinking-preserve` — Native thinking mode with historical thinking preservation, `reasoning_effort` controllable by the client
    - **6 optional pre-configured models** (enabled via `-enable-extended-models`):
-     - `qwen38-thinking-low`, `qwen38-thinking-medium`, `qwen38-thinking-xhigh`
-     - `qwen38-thinking-preserve-low`, `qwen38-thinking-preserve-medium`, `qwen38-thinking-preserve-xhigh`
-   - The prefix (`qwen38`) is customizable via `-virtual-model-prefix` to differentiate deployments when running multiple Qwen 3.8 variants.
+     - `deepseek41f-thinking-low`, `deepseek41f-thinking-medium`, `deepseek41f-thinking-xhigh`
+     - `deepseek41f-thinking-preserve-low`, `deepseek41f-thinking-preserve-medium`, `deepseek41f-thinking-preserve-xhigh`
+   - The prefix (`deepseek41f`) is customizable via `-virtual-model-prefix` to differentiate deployments when running multiple Qwen 3.8 variants.
 2. **Apply the official Qwen 3.8 sampling defaults** automatically for the selected mode:
    - **Thinking modes**: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`
    - **Instruct mode**: `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5`, `repetition_penalty=1.0`
@@ -42,8 +42,8 @@ This proxy's primary purpose is to:
    - `preserve_thinking=true` for preserve-thinking modes
    - The auto model is the exception on the chat path: it never writes `enable_thinking` there (vLLM derives it from `reasoning_effort`) and only pins `preserve_thinking`. On `/tokenize` it *does* pin the derived value, because that endpoint never runs vLLM's derivation.
 4. **Enforce the official reasoning effort** on pre-configured models:
-   - When a pre-configured model is called (e.g., `qwen38-thinking-low`), the proxy **always overrides** any client-provided `reasoning_effort` with the official value.
-   - For base thinking models (`qwen38-thinking`, `qwen38-thinking-preserve`), the proxy **does not touch** `reasoning_effort` — if the client sends a value it is passed through unchanged; if it is absent the backend applies its own default.
+   - When a pre-configured model is called (e.g., `deepseek41f-thinking-low`), the proxy **always overrides** any client-provided `reasoning_effort` with the official value.
+   - For base thinking models (`deepseek41f-thinking`, `deepseek41f-thinking-preserve`), the proxy **does not touch** `reasoning_effort` — if the client sends a value it is passed through unchanged; if it is absent the backend applies its own default.
 5. **Rewrite the model name** to the actual backend model name (e.g., `Qwen/Qwen3.8-27B`) before forwarding to vLLM
 6. **Fix vLLM response bugs** where non-thinking, non-streaming responses incorrectly place content in `reasoning_content` or `reasoning` fields instead of `content`
 7. **Enrich `/v1/models` endpoint** by fetching backend models and exposing virtual models with the same metadata (permissions, max_model_len, etc.)
@@ -54,16 +54,16 @@ This proxy's primary purpose is to:
 Requirements: Go 1.24.2 or later
 
 ```bash
-go build -o qwen38-rp .
+go build -o deepseek-41f-rp .
 ```
 
 ## Usage
 
 ```bash
-./qwen38-rp \
+./deepseek-41f-rp \
   -target "http://127.0.0.1:8000" \
   -served-model "Qwen/Qwen3.8-27B" \
-  -virtual-model-prefix "qwen38-27B" \
+  -virtual-model-prefix "deepseek41f-27B" \
   -enable-auto-model \
   -enable-extended-models
 ```
@@ -71,10 +71,10 @@ go build -o qwen38-rp .
 For the 2.4T-A95B variant (max model):
 
 ```bash
-./qwen38-rp \
+./deepseek-41f-rp \
   -target "http://127.0.0.1:8000" \
   -served-model "Qwen/Qwen3.8-2.4T-A95B" \
-  -virtual-model-prefix "qwen38-2.4T" \
+  -virtual-model-prefix "deepseek41f-2.4T" \
   -no-instruct \
   -enable-extended-models
 ```
@@ -84,10 +84,10 @@ For the 2.4T-A95B variant (max model):
 Or using environment variables:
 
 ```bash
-export QWEN38RP_TARGET="http://127.0.0.1:8000"
-export QWEN38RP_SERVED_MODEL_NAME="Qwen/Qwen3.8-27B"
-export QWEN38RP_ENABLE_EXTENDED_MODELS="true"
-./qwen38-rp
+export DEEPSEEK41F_RP_TARGET="http://127.0.0.1:8000"
+export DEEPSEEK41F_RP_SERVED_MODEL_NAME="Qwen/Qwen3.8-27B"
+export DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS="true"
+./deepseek-41f-rp
 ```
 
 ## Configuration
@@ -96,19 +96,19 @@ Configure the proxy using command-line flags or environment variables:
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
-| `-listen` | `QWEN38RP_LISTEN` | `0.0.0.0` | IP address to listen on |
-| `-port` | `QWEN38RP_PORT` | `9000` | Port to listen on |
-| `-target` | `QWEN38RP_TARGET` | `http://127.0.0.1:8000` | Backend target URL |
-| `-loglevel` | `QWEN38RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR) |
-| `-served-model` | `QWEN38RP_SERVED_MODEL_NAME` | (required) | Backend model name to use in outgoing requests |
-| `-enable-extended-models` | `QWEN38RP_ENABLE_EXTENDED_MODELS` | `false` | Expose the 6 pre-configured models (low/medium/xhigh) |
-| `-enable-auto-model` | `QWEN38RP_ENABLE_AUTO_MODEL` | `false` | Expose the mode-deriving `<prefix>-auto` model |
-| `-sampling-params` | `QWEN38RP_SAMPLING_PARAMS` | `fill` | Sampling policy for every virtual model: `off`, `fill`, or `enforce` |
-| `-auto-sampling-params` | `QWEN38RP_AUTO_SAMPLING_PARAMS` | (same as `-sampling-params`) | Sampling policy for `<prefix>-auto` only |
-| `-auto-preserve-thinking` | `QWEN38RP_AUTO_PRESERVE_THINKING` | `true` | Pin `preserve_thinking` on `<prefix>-auto` (set to `false` for compact context) |
-| `-enforce-sampling-params` | `QWEN38RP_ENFORCE_SAMPLING_PARAMS` | `false` | **Deprecated**: `true` maps to `-sampling-params=enforce`, `false` to `fill` |
-| `-virtual-model-prefix` | `QWEN38RP_VIRTUAL_MODEL_PREFIX` | `qwen38` | Prefix for virtual model names (e.g. `qwen38-27B`) |
-| `-no-instruct` | `QWEN38RP_NO_INSTRUCT` | `false` | Disable the instruct virtual model. **Required for the 2.4T-A95B max model**, which does not support instruct mode and recommends keeping thinking enabled. |
+| `-listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
+| `-port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on |
+| `-target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend target URL |
+| `-loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR) |
+| `-served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name to use in outgoing requests |
+| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Expose the 6 pre-configured models (low/medium/xhigh) |
+| `-enable-auto-model` | `DEEPSEEK41F_RP_ENABLE_AUTO_MODEL` | `false` | Expose the mode-deriving `<prefix>-auto` model |
+| `-sampling-params` | `DEEPSEEK41F_RP_SAMPLING_PARAMS` | `fill` | Sampling policy for every virtual model: `off`, `fill`, or `enforce` |
+| `-auto-sampling-params` | `DEEPSEEK41F_RP_AUTO_SAMPLING_PARAMS` | (same as `-sampling-params`) | Sampling policy for `<prefix>-auto` only |
+| `-auto-preserve-thinking` | `DEEPSEEK41F_RP_AUTO_PRESERVE_THINKING` | `true` | Pin `preserve_thinking` on `<prefix>-auto` (set to `false` for compact context) |
+| `-enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | **Deprecated**: `true` maps to `-sampling-params=enforce`, `false` to `fill` |
+| `-virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for virtual model names (e.g. `deepseek41f-27B`) |
+| `-no-instruct` | `DEEPSEEK41F_RP_NO_INSTRUCT` | `false` | Disable the instruct virtual model. **Required for the 2.4T-A95B max model**, which does not support instruct mode and recommends keeping thinking enabled. |
 
 ### Virtual Model Layers
 
@@ -147,7 +147,7 @@ On `/tokenize` the opposite is required: vLLM only applies that derivation insid
 2. **It keeps the prefix cache warm.** With `true`, turn N+1 contains turn N's assistant message byte-identically (thinking included), so the backend reuses the cached prefix and only pre-fills the new user turn. With `false` the prompt diverges at the start of the last assistant message, forcing a re-prefill of the assistant content *plus* the new user turn on **every** follow-up.
 3. **It does not duplicate an existing option.** `<prefix>-thinking` already means interleaved (thinking stripped between turns) and `<prefix>-thinking-preserve` means preserved; `-auto` is raw vLLM behaviour plus adapted sampling.
 
-Pinning it is legal whatever the mode, because vLLM's contradiction guard only inspects `enable_thinking`. Pass `-auto-preserve-thinking=false` (or `QWEN38RP_AUTO_PRESERVE_THINKING=false`) when compact context matters more than cache reuse.
+Pinning it is legal whatever the mode, because vLLM's contradiction guard only inspects `enable_thinking`. Pass `-auto-preserve-thinking=false` (or `DEEPSEEK41F_RP_AUTO_PRESERVE_THINKING=false`) when compact context matters more than cache reuse.
 
 `/tokenize` pins the same `preserve_thinking` value, from the same helper the chat path uses, plus the resolved `enable_thinking` and, when the client sent one, the template-accepted `reasoning_effort`. Together with mirroring preserved thinking history, this makes its count match the chat prompt (see [Token Counting](#token-counting)).
 
@@ -193,7 +193,7 @@ The instruct model is omitted when `-no-instruct` is set. This is **required for
 
 `-auto-sampling-params` overrides the policy for `<prefix>-auto` only, and defaults to the global policy when unset.
 
-The deprecated `-enforce-sampling-params` / `QWEN38RP_ENFORCE_SAMPLING_PARAMS` option is still honoured: `true` maps to `enforce`, `false` to `fill`. When both options are set, `-sampling-params` wins and a single warning is logged at startup.
+The deprecated `-enforce-sampling-params` / `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` option is still honoured: `true` maps to `enforce`, `false` to `fill`. When both options are set, `-sampling-params` wins and a single warning is logged at startup.
 
 ## Token Counting
 
@@ -242,7 +242,7 @@ With `-enable-auto-model`, a plain OpenAI client gets the right mode and the rig
 
 ```python
 completion = client.chat.completions.create(
-    model="qwen38-auto",
+    model="deepseek41f-auto",
     messages=messages,
     reasoning_effort="none",  # instruct mode + instruct sampling defaults
     stream=True,
@@ -258,7 +258,7 @@ When using a base model, the proxy injects `chat_template_kwargs` automatically.
 
 ```python
 completion = client.chat.completions.create(
-    model="qwen38-thinking-preserve",
+    model="deepseek41f-thinking-preserve",
     messages=messages,
     reasoning_effort="xhigh",  # client-controlled for base models
     stream=True,
@@ -272,7 +272,7 @@ For clients that expose a limited or mismatched set of `reasoning_effort` levels
 
 ```python
 completion = client.chat.completions.create(
-    model="qwen38-thinking-medium",  # reasoning_effort="medium" is automatic
+    model="deepseek41f-thinking-medium",  # reasoning_effort="medium" is automatic
     messages=messages,
     stream=True,
     stream_options={"include_usage": True},
@@ -332,25 +332,25 @@ Example systemd unit file:
 
 ```ini
 [Unit]
-Description=Qwen 3.8 Reverse Proxy
+Description=DeepSeek 4.1 Flash Reverse Proxy
 After=network.target
 
 [Service]
 Type=notify
-User=qwen38-rp
-Group=qwen38-rp
-ExecStart=/usr/local/bin/qwen38-rp -served-model "Qwen/Qwen3.8-27B" -virtual-model-prefix "qwen38-27B" -enable-extended-models
+User=deepseek-41f-rp
+Group=deepseek-41f-rp
+ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "Qwen/Qwen3.8-27B" -virtual-model-prefix "deepseek41f-27B" -enable-extended-models
 Restart=on-failure
-Environment=QWEN38RP_LOGLEVEL=INFO
+Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-⚠️ **Security Best Practice**: Always run the proxy under a dedicated, unprivileged user account (e.g., `qwen38-rp`). Never run as root. Create the user with:
+⚠️ **Security Best Practice**: Always run the proxy under a dedicated, unprivileged user account (e.g., `deepseek-41f-rp`). Never run as root. Create the user with:
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin qwen38-rp
-sudo chown qwen38-rp:qwen38-rp /usr/local/bin/qwen38-rp
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin deepseek-41f-rp
+sudo chown deepseek-41f-rp:deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
 ```
 
 ## Graceful Shutdown
@@ -368,10 +368,10 @@ The suite covers the proxy behaviour (mode resolution, sampling policy, kwarg pa
 
 ```bash
 set -a; . ./.backend.env; set +a   # VLLM_BASE_URL, VLLM_API_KEY (gitignored)
-QWEN38RP_TEST_TARGET_URL="$VLLM_BASE_URL" go test -run Integration -v .
+DEEPSEEK41F_RP_TEST_TARGET_URL="$VLLM_BASE_URL" go test -run Integration -v .
 # optional overrides:
-# QWEN38RP_TEST_SERVED_MODEL=Qwen/Qwen3.8-27B
-# QWEN38RP_TEST_API_KEY=...   (falls back to VLLM_API_KEY)
+# DEEPSEEK41F_RP_TEST_SERVED_MODEL=Qwen/Qwen3.8-27B
+# DEEPSEEK41F_RP_TEST_API_KEY=...   (falls back to VLLM_API_KEY)
 ```
 
 These integration tests generate with `max_tokens: 1` and assert relative equality between `/tokenize` and `usage.prompt_tokens`, never absolute numbers, so they stay portable across tokenizers and model revisions. They cover thinking history with both `preserve_thinking` values and the `low`/`medium` effort directives — the cases where a divergence is invisible at the kwargs level.

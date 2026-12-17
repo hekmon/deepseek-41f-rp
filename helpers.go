@@ -105,7 +105,7 @@ func copyHeaders(w http.ResponseWriter, resp *http.Response) {
 // httpError writes an OpenAI-compatible JSON error response
 func httpError(ctx context.Context, w http.ResponseWriter, statusCode int) {
 	reqID := ctx.Value(httplog.ReqIDKey)
-	message := fmt.Sprintf("%s - check qwen38-rp logs for more details (request id #%v)",
+	message := fmt.Sprintf("%s - check deepseek-41f-rp logs for more details (request id #%v)",
 		http.StatusText(statusCode),
 		reqID,
 	)

@@ -1,4 +1,4 @@
-module github.com/iguanesolutions/qwen38-rp
+module github.com/hekmon/deepseek-41f-rp
 
 go 1.24.2
 

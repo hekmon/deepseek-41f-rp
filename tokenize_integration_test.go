@@ -16,10 +16,10 @@ import (
 
 // These tests need a live vLLM backend and are skipped unless one is configured:
 //
-//	QWEN38RP_TEST_TARGET_URL=http://127.0.0.1:8000 go test -run Integration -v .
+//	DEEPSEEK41F_RP_TEST_TARGET_URL=http://127.0.0.1:8000 go test -run Integration -v .
 //
-// QWEN38RP_TEST_SERVED_MODEL overrides the model name (by default it is discovered from
-// the backend's /v1/models). QWEN38RP_TEST_API_KEY sets the bearer token; VLLM_API_KEY is
+// DEEPSEEK41F_RP_TEST_SERVED_MODEL overrides the model name (by default it is discovered from
+// the backend's /v1/models). DEEPSEEK41F_RP_TEST_API_KEY sets the bearer token; VLLM_API_KEY is
 // used as a fallback, so `set -a; . ./.backend.env; set +a` is enough.
 //
 // They assert count equality between /v1/chat/completions (usage.prompt_tokens) and
@@ -42,7 +42,7 @@ func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func integrationAPIKey() string {
-	if key := os.Getenv("QWEN38RP_TEST_API_KEY"); key != "" {
+	if key := os.Getenv("DEEPSEEK41F_RP_TEST_API_KEY"); key != "" {
 		return key
 	}
 	return os.Getenv("VLLM_API_KEY")
@@ -50,20 +50,20 @@ func integrationAPIKey() string {
 
 func integrationTarget(t *testing.T) (*url.URL, string, *http.Client) {
 	t.Helper()
-	rawTarget := os.Getenv("QWEN38RP_TEST_TARGET_URL")
+	rawTarget := os.Getenv("DEEPSEEK41F_RP_TEST_TARGET_URL")
 	if rawTarget == "" {
-		t.Skip("QWEN38RP_TEST_TARGET_URL is not set, skipping live backend integration test")
+		t.Skip("DEEPSEEK41F_RP_TEST_TARGET_URL is not set, skipping live backend integration test")
 	}
 	target, err := url.Parse(rawTarget)
 	if err != nil {
-		t.Fatalf("parse QWEN38RP_TEST_TARGET_URL: %v", err)
+		t.Fatalf("parse DEEPSEEK41F_RP_TEST_TARGET_URL: %v", err)
 	}
 	client := &http.Client{
 		Timeout:   2 * time.Minute,
 		Transport: bearerTransport{key: integrationAPIKey(), base: http.DefaultTransport},
 	}
 
-	servedModel := os.Getenv("QWEN38RP_TEST_SERVED_MODEL")
+	servedModel := os.Getenv("DEEPSEEK41F_RP_TEST_SERVED_MODEL")
 	if servedModel == "" {
 		servedModel = integrationDiscoverModel(t, client, target)
 	}

@@ -46,7 +46,7 @@ jobs:
       - name: Build, tag, and push docker image to GitHub Container Registry
         env:
           REGISTRY: ghcr.io
-          REPOSITORY: ${{ github.repository_owner }}/qwen38-rp
+          REPOSITORY: ${{ github.repository_owner }}/deepseek-41f-rp
           IMAGE_TAG: ${{ github.ref_name }}
         run: |
           docker build -t $REGISTRY/$REPOSITORY:$IMAGE_TAG .
@@ -55,7 +55,7 @@ jobs:
       - name: Also tag with latest
         env:
           REGISTRY: ghcr.io
-          REPOSITORY: ${{ github.repository_owner }}/qwen38-rp
+          REPOSITORY: ${{ github.repository_owner }}/deepseek-41f-rp
           IMAGE_TAG: ${{ github.ref_name }}
         run: |
           docker tag $REGISTRY/$REPOSITORY:$IMAGE_TAG $REGISTRY/$REPOSITORY:latest
