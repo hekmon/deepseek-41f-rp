@@ -2,11 +2,11 @@
 
 Put the whole DeepSeek v4.1 Flash reasoning scale inside your OpenAI client.
 
-DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and the standard string efforts are understood, but they land on only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between, and most clients can send nothing else.
+DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and DeepSeek's own three string efforts reach only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between, and most clients can send nothing else.
 
-**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto well-spaced points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
+**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
 
-Optionally, `-enable-extended-models` also publishes the levels as preset model names (`<prefix>-instruct`, `<prefix>-thinking-<level>`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
+Optionally, `-enable-extended-models` also publishes the effort levels and the non-reasoning model as preset model names (`<prefix>-thinking-<level>` and `<prefix>-instruct`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
 
 ## Scope
 
@@ -79,7 +79,7 @@ The prefix (`deepseek41f`) is customizable with `-virtual-model-prefix` to tell 
 
 The base model `<prefix>` does the real work: it takes the reasoning effort from the request — the whole ladder, `none` or `chat` for off, or any whole number from 1 to 100 — so nothing has to be enabled for it.
 
-The preset models below are the optional shortcut that `-enable-extended-models` adds, for clients that cannot send a reasoning effort at all. Each one has its effort fixed in its name, so selecting the model is enough:
+The table below lists the base model `<prefix>` alongside the preset models that `-enable-extended-models` adds, the optional shortcut for clients that cannot send a reasoning effort at all. Each preset model has its effort fixed in its name, so selecting the model is enough:
 
 | Model | Reasoning effort used |
 |-------|-----------------------|
