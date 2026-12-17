@@ -390,6 +390,47 @@ func TestHealthAndPassthrough(t *testing.T) {
 			}
 		}
 	})
+
+	// A target base path that ends in a slash is joined to the catch-all path with a
+	// single slash: the target's own trailing slash is dropped, and the trailing slash of
+	// a client path that has one survives the join.
+	t.Run("catch-all request under a target base path with a trailing slash", func(t *testing.T) {
+		for _, basePath := range []string{"/", "/base/", "/my%2Fbase/", "/%2E%2E/base/"} {
+			for _, sent := range []string{"/custom/a%2Fb", "/custom/a%2Fb/?x=1", "/custom/path/"} {
+				t.Run(basePath+"/"+sent, func(t *testing.T) {
+					backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + basePath)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+					if rec.Code != http.StatusOK {
+						t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					clientPath, wantQuery, _ := strings.Cut(sent, "?")
+					want := strings.TrimSuffix(basePath, "/") + clientPath
+					if received.EscapedPath != want {
+						t.Errorf("path: want %q, got %q", want, received.EscapedPath)
+					}
+					if strings.Contains(received.EscapedPath, "//") {
+						t.Errorf("path: want a single slash where the target path joins the client path, got %q",
+							received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					if received.Query != wantQuery {
+						t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+					}
+				})
+			}
+		}
+	})
 }
 
 // TestFixedRoutePaths covers the backend path of the five fixed routes: whatever
@@ -529,6 +570,92 @@ func TestFixedRoutePaths(t *testing.T) {
 						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
 					}
 					route.handled(t, proxy, rec)
+				})
+			}
+		}
+	})
+
+	// A target base path that ends in a slash is joined to the route's literal path with a
+	// single slash: the target's own trailing slash is dropped and no doubled slash
+	// reaches the backend.
+	t.Run("under a target base path with a trailing slash", func(t *testing.T) {
+		for _, basePath := range []string{"/", "/base/", "/my%2Fbase/", "/%2E%2E/base/"} {
+			for _, route := range routes {
+				spelling := route.spellings[len(route.spellings)-1]
+				t.Run(basePath+"/"+route.name+"/"+spelling, func(t *testing.T) {
+					backend := newTestBackend(t, route.respond)
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + basePath)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					var requestBody io.Reader
+					if route.body != "" {
+						requestBody = strings.NewReader(route.body)
+					}
+					rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					want := strings.TrimSuffix(basePath, "/") + route.path
+					if received.EscapedPath != want {
+						t.Errorf("backend path: want %q, got %q", want, received.EscapedPath)
+					}
+					if strings.Contains(received.EscapedPath, "//") {
+						t.Errorf("backend path: want a single slash where the target path joins the route, got %q",
+							received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected backend path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					route.handled(t, proxy, rec)
+				})
+			}
+		}
+	})
+
+	// The trailing slash of the route path as the client spelled it survives the join with
+	// a target base path that ends in a slash: the target's trailing slash is dropped, the
+	// client's is kept. The router hands such a request to the catch-all handler, which
+	// forwards the path the client spelled, so only the path is checked here.
+	t.Run("under a target base path with a trailing slash, a client trailing slash survives", func(t *testing.T) {
+		for _, basePath := range []string{"/", "/base/", "/my%2Fbase/"} {
+			for _, route := range routes {
+				sent := route.path + "/"
+				t.Run(basePath+"/"+route.name+"/"+sent, func(t *testing.T) {
+					backend := newTestBackend(t, route.respond)
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + basePath)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					var requestBody io.Reader
+					if route.body != "" {
+						requestBody = strings.NewReader(route.body)
+					}
+					rec := proxy.send(t, proxy.mux(), route.method, sent, requestBody, nil)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					want := strings.TrimSuffix(basePath, "/") + sent
+					if received.EscapedPath != want {
+						t.Errorf("backend path: want %q, got %q", want, received.EscapedPath)
+					}
+					if strings.Contains(received.EscapedPath, "//") {
+						t.Errorf("backend path: want a single slash where the target path joins the route, got %q",
+							received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected backend path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
 				})
 			}
 		}
