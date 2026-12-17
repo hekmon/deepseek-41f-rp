@@ -1,239 +1,173 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/url"
-	"strconv"
-	"syscall"
+	"strings"
 
 	"github.com/hekmon/httplog/v3"
 )
 
-// Default virtual model suffixes for Qwen 3.8
+// Virtual model suffixes.
 const (
-	instructSuffix         = "instruct"
-	thinkingSuffix         = "thinking"
-	thinkingPreserveSuffix = "thinking-preserve"
-	autoSuffix             = "auto"
+	instructSuffix = "instruct"
+	thinkingSuffix = "thinking"
 )
 
-// Qwen 3.8 modes, as resolved by the auto virtual model.
-const (
-	modeThinking = "thinking"
-	modeInstruct = "instruct"
-)
-
-var extendedSuffixes = []string{"low", "medium", "xhigh"}
-
-var (
-	// Thinking modes sampling parameters
-	thinkingParams = map[string]any{
-		"temperature":        1.0,
-		"top_p":              0.95,
-		"top_k":              20,
-		"min_p":              0.0,
-		"presence_penalty":   0.0,
-		"repetition_penalty": 1.0,
-	}
-	// Instruct mode sampling parameters
-	instructParams = map[string]any{
-		"temperature":        0.7,
-		"top_p":              0.80,
-		"top_k":              20,
-		"min_p":              0.0,
-		"presence_penalty":   1.5,
-		"repetition_penalty": 1.0,
-	}
-)
-
-// ModelProfile defines the behavior of a virtual model.
-type ModelProfile struct {
-	Name string
-	// Auto marks the mode-deriving virtual model: Think, SamplingParams and Effort are
-	// resolved per request from the client's reasoning_effort / chat_template_kwargs.
-	Auto             bool
-	Think            bool
-	PreserveThinking bool
-	Effort           string // empty = client configurable; else "low", "medium", or "xhigh"
-	SamplingParams   map[string]any
+// effortLevel couples a named reasoning effort with the numeric value the backend
+// receives for it.
+type effortLevel struct {
+	Label string
+	Value int
 }
 
-// buildModelProfiles creates the virtual model registry.
-// Uses prefix for model names; adds 6 pre-configured ones if enableExtended is true.
-// If noInstruct is true, the instruct model is omitted (for variants that do not support it).
-// If enableAuto is true, the mode-deriving auto model is added as well.
-func buildModelProfiles(prefix string, enableExtended bool, noInstruct bool, enableAuto bool) map[string]ModelProfile {
-	instructModel := prefix + "-" + instructSuffix
-	thinkingModel := prefix + "-" + thinkingSuffix
-	thinkingPreserveModel := prefix + "-" + thinkingPreserveSuffix
+// effortLadder lists the reasoning effort levels in ascending order. The proxy sends the
+// numeric value rather than the label: both supported backends accept these numbers,
+// while each of them resolves the labels differently on its own.
+var effortLadder = []effortLevel{
+	{Label: "minimal", Value: 18},
+	{Label: "low", Value: 27},
+	{Label: "medium", Value: 50},
+	{Label: "high", Value: 61},
+	{Label: "xhigh", Value: 84},
+	{Label: "max", Value: 100},
+}
 
-	profiles := map[string]ModelProfile{}
+// defaultEffortLabel is the level applied when a client names the base model and sends no
+// reasoning effort: the midpoint of the ladder.
+const defaultEffortLabel = "medium"
 
-	if enableAuto {
-		autoModel := prefix + "-" + autoSuffix
-		profiles[autoModel] = ModelProfile{Name: autoModel, Auto: true}
-	}
-	if !noInstruct {
-		profiles[instructModel] = ModelProfile{
-			Name: instructModel, Think: false, PreserveThinking: false,
-			Effort: "", SamplingParams: instructParams,
+// ladderValue returns the numeric value of a ladder label.
+func ladderValue(label string) (int, bool) {
+	for _, level := range effortLadder {
+		if level.Label == label {
+			return level.Value, true
 		}
 	}
-	profiles[thinkingModel] = ModelProfile{
-		Name: thinkingModel, Think: true, PreserveThinking: false,
-		Effort: "", SamplingParams: thinkingParams,
-	}
-	profiles[thinkingPreserveModel] = ModelProfile{
-		Name: thinkingPreserveModel, Think: true, PreserveThinking: true,
-		Effort: "", SamplingParams: thinkingParams,
-	}
+	return 0, false
+}
 
-	if enableExtended {
-		for _, suffix := range extendedSuffixes {
-			profiles[thinkingModel+"-"+suffix] = ModelProfile{
-				Name: thinkingModel + "-" + suffix, Think: true, PreserveThinking: false,
-				Effort: suffix, SamplingParams: thinkingParams,
-			}
-			profiles[thinkingPreserveModel+"-"+suffix] = ModelProfile{
-				Name: thinkingPreserveModel + "-" + suffix, Think: true, PreserveThinking: true,
-				Effort: suffix, SamplingParams: thinkingParams,
-			}
-		}
-	}
+// defaultEffortValue returns the numeric effort applied when the client sends none.
+func defaultEffortValue() int {
+	value, _ := ladderValue(defaultEffortLabel)
+	return value
+}
 
+// ModelProfile describes one virtual model.
+type ModelProfile struct {
+	Name string
+	// Off marks a model that never reasons: the proxy sends the off wire value and
+	// overrides whatever effort the client asked for.
+	Off bool
+	// EffortLevel, when non-empty, is the ladder level the model forces on every request.
+	EffortLevel string
+}
+
+// forcedEffortValue returns the numeric effort a fixed thinking model forces.
+func (p ModelProfile) forcedEffortValue() (int, bool) {
+	if p.EffortLevel == "" {
+		return 0, false
+	}
+	return ladderValue(p.EffortLevel)
+}
+
+// virtualModelNames returns the virtual model names in a stable order: the base model
+// always, and with the extended gate the instruct model plus one model per effort level.
+func virtualModelNames(prefix string, gate bool) []string {
+	names := []string{prefix}
+	if !gate {
+		return names
+	}
+	names = append(names, prefix+"-"+instructSuffix)
+	for _, level := range effortLadder {
+		names = append(names, prefix+"-"+thinkingSuffix+"-"+level.Label)
+	}
+	return names
+}
+
+// buildModelProfiles builds the virtual model registry described by virtualModelNames.
+func buildModelProfiles(prefix string, gate bool) map[string]ModelProfile {
+	names := virtualModelNames(prefix, gate)
+	profiles := make(map[string]ModelProfile, len(names))
+	for _, name := range names {
+		profiles[name] = buildModelProfile(prefix, name)
+	}
 	return profiles
 }
 
-// profileMode returns the Qwen mode name of a fixed profile, for logging.
-func profileMode(profile ModelProfile) string {
-	if profile.Think {
-		return modeThinking
+// buildModelProfile classifies one virtual model name.
+func buildModelProfile(prefix, name string) ModelProfile {
+	profile := ModelProfile{Name: name}
+	switch {
+	case name == prefix+"-"+instructSuffix:
+		profile.Off = true
+	case strings.HasPrefix(name, prefix+"-"+thinkingSuffix+"-"):
+		profile.EffortLevel = strings.TrimPrefix(name, prefix+"-"+thinkingSuffix+"-")
 	}
-	return modeInstruct
+	return profile
 }
 
-// resolveAutoMode derives the Qwen mode of the auto virtual model from the request.
-//
-// Precedence: an explicit boolean chat_template_kwargs.enable_thinking wins; otherwise
-// reasoning_effort == "none" selects instruct mode and anything else thinking mode.
-// The resolved mode only drives sampling (and the response bug fix) — it is never
-// written back as enable_thinking, so the backend keeps deriving it from
-// reasoning_effort itself.
-func resolveAutoMode(data map[string]any) (string, error) {
-	if raw, present := data["chat_template_kwargs"]; present && raw != nil {
-		kwargs, ok := raw.(map[string]any)
-		if !ok {
-			return "", errors.New("chat_template_kwargs is not a map[string]any")
-		}
-		if rawEnableThinking, present := kwargs["enable_thinking"]; present {
-			if enableThinking, isBool := rawEnableThinking.(bool); isBool {
-				if enableThinking {
-					return modeThinking, nil
-				}
-				return modeInstruct, nil
-			}
-			// Non-boolean enable_thinking is ignored, leaving the default thinking mode.
-			return modeThinking, nil
-		}
+// requireVirtualModel returns the virtual model the request names. It answers the client
+// with HTTP 400 and reports false when the model member is missing, is not a JSON string,
+// or is not a virtual model.
+func requireVirtualModel(w http.ResponseWriter, r *http.Request, data map[string]any,
+	profiles map[string]ModelProfile, logger *slog.Logger) (ModelProfile, bool) {
+	ctx := r.Context()
+	modelName, isString := data["model"].(string)
+	if !isString {
+		logger.Error("missing or invalid model in request body")
+		httpError(ctx, w, http.StatusBadRequest)
+		return ModelProfile{}, false
 	}
-	if effort, ok := data["reasoning_effort"].(string); ok && effort == "none" {
-		return modeInstruct, nil
+	profile, valid := profiles[modelName]
+	if !valid {
+		logger.Error("unsupported model", slog.String("model", modelName))
+		httpError(ctx, w, http.StatusBadRequest)
+		return ModelProfile{}, false
 	}
-	return modeThinking, nil
+	return profile, true
 }
 
-// chatTemplateKwargs returns the request's chat_template_kwargs map, creating it when
-// absent or null. A non-object value is an error.
-func chatTemplateKwargs(data map[string]any) (map[string]any, error) {
-	raw, present := data["chat_template_kwargs"]
-	if !present || raw == nil {
-		kwargs := map[string]any{}
-		data["chat_template_kwargs"] = kwargs
-		return kwargs, nil
-	}
-	kwargs, ok := raw.(map[string]any)
-	if !ok {
-		return nil, errors.New("chat_template_kwargs is not a map[string]any")
-	}
-	return kwargs, nil
-}
-
-// autoChatTemplateKwargs returns the chat_template_kwargs the auto model pins on every
-// path. It is the single source of truth shared by the chat completions and tokenize
-// paths, so they cannot drift apart again.
-//
-// enable_thinking is deliberately absent: vLLM derives it from reasoning_effort, and
-// injecting it re-creates the "thinking + none" 400 trap.
-func autoChatTemplateKwargs(cfg Config) map[string]any {
-	return map[string]any{"preserve_thinking": cfg.AutoPreserveThinking}
-}
-
-// autoModeRejection returns a client-facing detail message when the resolved auto mode
-// cannot be served by this deployment, or "" when the request is legal. Shared by the
-// chat and tokenize paths so both reject the same requests.
-func autoModeRejection(mode string, noInstruct bool) string {
-	if mode == modeInstruct && noInstruct {
-		return "no instruct mode on this deployment; omit reasoning_effort or use a thinking model"
-	}
-	return ""
-}
-
-// legacyCompletions handles /v1/completions (text completions API).
-// Unlike chat completions, this endpoint uses raw prompts with no chat template.
-// We only validate the virtual model name, swap it to the served model, and fix
-// the model name in the response. No sampling params or chat_template_kwargs.
-func legacyCompletions(httpCli *http.Client, target *url.URL,
-	servedModel string, profiles map[string]ModelProfile) http.HandlerFunc {
+// transform handles POST /v1/chat/completions: it swaps the virtual model name for the
+// served one and writes the effort, sampling and reasoning members the virtual model
+// calls for.
+func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		// Read request body
-		// Full body materialization is required to rewrite JSON fields in-place.
-		// This is acceptable for Qwen 3.8's text-only outputs.
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-		requestBody, err := io.ReadAll(r.Body)
-		if err != nil {
-			logger.Error("failed to read body", slog.String("error", err.Error()))
-			httpError(ctx, w, readBodyStatusCode(err))
+		data, statusCode := readJSONObject(w, r, logger)
+		if statusCode != 0 {
+			httpError(ctx, w, statusCode)
 			return
 		}
-		// Parse request body
-		var data map[string]any
-		if err = json.Unmarshal(requestBody, &data); err != nil {
-			logger.Error("failed to parse body as JSON", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
-			return
-		}
-		modelName, ok := data["model"].(string)
+		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
 		if !ok {
-			logger.Error("missing/invalid model in request body")
+			return
+		}
+		if err := validateChatTemplateKwargs(data); err != nil {
+			logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
 			httpError(ctx, w, http.StatusBadRequest)
 			return
 		}
-		// Validate virtual model name
-		if _, valid := profiles[modelName]; !valid {
-			logger.Error("unsupported model", slog.String("model", modelName))
+		if err := applyChatEffort(data, profile, offWireValue); err != nil {
+			logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
 			httpError(ctx, w, http.StatusBadRequest)
 			return
 		}
-		logger.Info("legacy completions model matched", slog.String("virtual_model", modelName))
-
-		// Track streaming mode for response fixing
-		var stream bool
-		if streamVal, ok := data["stream"]; ok {
-			stream, _ = streamVal.(bool)
-		}
-		// Swap model name, preserve everything else
-		virtualModel := modelName
-		data["model"] = servedModel
-		requestBody, err = json.Marshal(data)
+		applySamplingDefaults(data, cfg.EnforceSamplingParams, logger)
+		mirrorRequestReasoning(data["messages"])
+		stream := isStreaming(data)
+		logger.Info("model matched",
+			slog.String("virtual_model", profile.Name),
+			slog.String("served_model", cfg.ServedModelName),
+			slog.Bool("stream", stream),
+		)
+		// Override the model name for the backend, keeping the virtual one for the response
+		data["model"] = cfg.ServedModelName
+		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal request body", slog.Any("error", err))
 			httpError(ctx, w, http.StatusInternalServerError)
@@ -241,328 +175,137 @@ func legacyCompletions(httpCli *http.Client, target *url.URL,
 		}
 		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
 		modifiedRequests.Add(1)
-		// Prepare and send outgoing request
-		outreq := r.Clone(ctx)
-		rewriteRequestURL(outreq, target)
-		stripHopByHopHeaders(outreq)
-		outreq.Body = io.NopCloser(bytes.NewReader(requestBody))
-		outreq.ContentLength = int64(len(requestBody))
-		outreq.RequestURI = ""
-		outResp, err := httpCli.Do(outreq)
-		if err != nil {
-			logger.Error("failed to send upstream request", slog.Any("error", err))
-			switch {
-			case errors.Is(err, syscall.ECONNREFUSED):
-				httpError(ctx, w, http.StatusBadGateway)
-			default:
-				httpError(ctx, w, http.StatusInternalServerError)
-			}
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
+		if outResp == nil {
 			return
 		}
 		defer outResp.Body.Close()
-		if stream && outResp.StatusCode >= 200 && outResp.StatusCode < 300 {
-			logger.Debug("streaming response to client with model name fix")
-			copyHeaders(w, outResp)
-			w.WriteHeader(outResp.StatusCode)
-			if err = streamResponse(w, outResp.Body, virtualModel, logger); err != nil {
-				logger.Error("failed to stream response", slog.String("error", err.Error()))
-			}
-		} else if stream {
-			logger.Warn("backend returned error for streaming request, passing through raw response",
-				slog.Int("status", outResp.StatusCode),
-			)
-			copyHeaders(w, outResp)
-			w.WriteHeader(outResp.StatusCode)
-			if _, err = io.Copy(w, outResp.Body); err != nil {
-				logger.Error("failed to write error response", slog.String("error", err.Error()))
-			}
-		} else {
-			responseBody, err := io.ReadAll(outResp.Body)
-			if err != nil {
-				logger.Error("failed to read response body", slog.String("error", err.Error()))
-				httpError(ctx, w, http.StatusInternalServerError)
-				return
-			}
-			// Only fix model name on success; pass through errors as-is
-			if outResp.StatusCode >= 200 && outResp.StatusCode < 300 {
-				responseBody = fixModelNameInResponse(responseBody, virtualModel, logger)
-			}
-			copyHeaders(w, outResp)
-			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
-			w.WriteHeader(outResp.StatusCode)
-			if _, err = w.Write(responseBody); err != nil {
-				logger.Error("failed to write response", slog.String("error", err.Error()))
-			}
-		}
-	}
-}
-
-// fixModelNameInResponse replaces the backend model name with the virtual model name in a JSON response.
-func fixModelNameInResponse(responseBody []byte, virtualModel string, logger *slog.Logger) []byte {
-	var data map[string]any
-	if err := json.Unmarshal(responseBody, &data); err != nil {
-		return responseBody
-	}
-	if modelStr, ok := data["model"].(string); ok {
-		logger.Debug("fixing model name in response",
-			slog.String("original", modelStr),
-			slog.String("replacement", virtualModel),
+		relayJSONResponse(ctx, w, outResp, stream,
+			func(body []byte) []byte { return rewriteChatResponse(body, profile.Name, logger) },
+			func(event []byte) []byte { return fixChatSSEEvent(event, profile.Name, logger) },
+			logger,
 		)
-		data["model"] = virtualModel
-		fixedBody, err := json.Marshal(data)
-		if err != nil {
-			return responseBody
-		}
-		return fixedBody
 	}
-	return responseBody
 }
 
-func transform(httpCli *http.Client, target *url.URL,
-	cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
-	samplingPolicy := cfg.samplingPolicy()
-	autoSamplingPolicy := cfg.autoSamplingPolicy()
+// responses handles POST /v1/responses: it swaps the virtual model name for the served
+// one and writes the effort and sampling members the virtual model calls for. Responses
+// carry their reasoning effort in the reasoning object, which is the only effort member
+// the backend of this endpoint honours.
+func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Prepare
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		var stream bool // Track streaming for response fixing
-		// Read request body
-		// Full body materialization is required to rewrite JSON fields in-place.
-		// This is acceptable for Qwen 3.8's text-only outputs.
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-		requestBody, err := io.ReadAll(r.Body)
-		if err != nil {
-			logger.Error("failed to read body", slog.String("error", err.Error()))
-			httpError(ctx, w, readBodyStatusCode(err))
+		data, statusCode := readJSONObject(w, r, logger)
+		if statusCode != 0 {
+			httpError(ctx, w, statusCode)
 			return
 		}
-		// Parse request body
-		var data map[string]any
-		err = json.Unmarshal(requestBody, &data)
-		if err != nil {
-			logger.Error("failed to parse body as JSON", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
-			return
-		}
-		modelName, ok := data["model"].(string)
+		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
 		if !ok {
-			logger.Error("missing/invalid model in request body")
+			return
+		}
+		if err := validateChatTemplateKwargs(data); err != nil {
+			logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
 			httpError(ctx, w, http.StatusBadRequest)
 			return
 		}
-		// Track streaming mode for response fixing
-		if streamVal, ok := data["stream"]; ok {
-			stream, _ = streamVal.(bool)
-		}
-		// Resolve virtual model profile
-		profile, valid := profiles[modelName]
-		if !valid {
-			logger.Error("unsupported model", slog.String("model", modelName))
+		if err := applyResponsesEffort(data, profile, offWireValue); err != nil {
+			logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
 			httpError(ctx, w, http.StatusBadRequest)
 			return
 		}
-
-		// Track the virtual model name requested by client (before override)
-		virtualModel := modelName
-		// Override model name for backend
+		applySamplingDefaults(data, cfg.EnforceSamplingParams, logger)
+		stream := isStreaming(data)
+		logger.Info("model matched",
+			slog.String("virtual_model", profile.Name),
+			slog.String("served_model", cfg.ServedModelName),
+			slog.Bool("stream", stream),
+		)
 		data["model"] = cfg.ServedModelName
-
-		// think is the Qwen mode actually used by the request, for response fixing
-		think := profile.Think
-
-		if profile.Auto {
-			mode, err := resolveAutoMode(data)
-			if err != nil {
-				logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-				httpError(ctx, w, http.StatusBadRequest)
-				return
-			}
-			if detail := autoModeRejection(mode, cfg.NoInstruct); detail != "" {
-				logger.Warn("auto model resolved to instruct mode but instruct is disabled on this deployment",
-					slog.String("virtual_model", modelName),
-				)
-				httpErrorWithDetail(ctx, w, http.StatusBadRequest, detail)
-				return
-			}
-			think = mode == modeThinking
-
-			logger.Info("model matched",
-				slog.String("virtual_model", modelName),
-				slog.Bool("auto", true),
-				slog.String("mode", mode),
-				slog.String("sampling_policy", string(autoSamplingPolicy)),
-				slog.Bool("preserve_thinking", cfg.AutoPreserveThinking),
-			)
-
-			// Apply the sampling defaults of the resolved mode
-			samplingParams := thinkingParams
-			if mode == modeInstruct {
-				samplingParams = instructParams
-			}
-			applySamplingParams(data, samplingParams, mode, autoSamplingPolicy, logger)
-
-			// Never write enable_thinking here: vLLM derives it from reasoning_effort
-			// (enable_thinking = reasoning_effort != "none"), and injecting it
-			// re-creates the "thinking + none" 400 trap.
-			kwargs, err := chatTemplateKwargs(data)
-			if err != nil {
-				logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-				httpError(ctx, w, http.StatusBadRequest)
-				return
-			}
-			maps.Copy(kwargs, autoChatTemplateKwargs(cfg))
-
-			// reasoning_effort is passed through untouched, including "none".
-		} else {
-			logger.Info("model matched",
-				slog.String("virtual_model", modelName),
-				slog.Bool("think", profile.Think),
-				slog.Bool("preserve_thinking", profile.PreserveThinking),
-				slog.String("effort", profile.Effort),
-			)
-
-			// Apply sampling parameters
-			applySamplingParams(data, profile.SamplingParams, profileMode(profile), samplingPolicy, logger)
-
-			// Set chat_template_kwargs
-			kwargsMap, err := chatTemplateKwargs(data)
-			if err != nil {
-				logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-				httpError(ctx, w, http.StatusBadRequest)
-				return
-			}
-			kwargsMap["enable_thinking"] = profile.Think
-			kwargsMap["preserve_thinking"] = profile.PreserveThinking
-
-			// Handle reasoning_effort for pre-configured models (immutable contract)
-			if profile.Effort != "" {
-				if clientEffort, ok := data["reasoning_effort"].(string); ok && clientEffort != profile.Effort {
-					logger.Warn("overriding client reasoning_effort with pre-configured model value",
-						slog.String("virtual_model", modelName),
-						slog.String("client_effort", clientEffort),
-						slog.String("enforced_effort", profile.Effort),
-					)
-				}
-				data["reasoning_effort"] = profile.Effort
-			}
-			// For base thinking models, do NOT touch reasoning_effort if absent —
-			// the backend enforces its own default.
-		}
-
-		// Marshal request body
-		requestBody, err = json.Marshal(data)
+		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal request body", slog.Any("error", err))
 			httpError(ctx, w, http.StatusInternalServerError)
 			return
 		}
-		// Request bodies are not logged for the auto model: the client's payload
-		// drives the mode resolution and can be large and sensitive.
-		if !profile.Auto {
-			logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
-		}
-		// Track modified request
+		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
 		modifiedRequests.Add(1)
-		// Prepare outgoing request
-		outreq := r.Clone(ctx)
-		rewriteRequestURL(outreq, target)
-		stripHopByHopHeaders(outreq)
-		outreq.Body = io.NopCloser(bytes.NewReader(requestBody))
-		outreq.ContentLength = int64(len(requestBody))
-		outreq.RequestURI = ""
-		// Send request
-		outResp, err := httpCli.Do(outreq)
-		if err != nil {
-			logger.Error("failed to send upstream request", slog.Any("error", err))
-			switch {
-			case errors.Is(err, syscall.ECONNREFUSED):
-				httpError(ctx, w, http.StatusBadGateway)
-			default:
-				httpError(ctx, w, http.StatusInternalServerError)
-			}
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
+		if outResp == nil {
 			return
 		}
 		defer outResp.Body.Close()
-
-		if stream && outResp.StatusCode >= 200 && outResp.StatusCode < 300 {
-			// Streaming mode: copy headers and proxy response body with model name fixing
-			logger.Debug("streaming response to client with model name fix")
-			copyHeaders(w, outResp)
-			w.WriteHeader(outResp.StatusCode)
-			if err = streamResponse(w, outResp.Body, virtualModel, logger); err != nil {
-				logger.Error("failed to stream response", slog.String("error", err.Error()))
-			}
-		} else if stream {
-			// Backend returned an error for a streaming request: pass through the raw error body
-			logger.Warn("backend returned error for streaming request, passing through raw response",
-				slog.Int("status", outResp.StatusCode),
-			)
-			copyHeaders(w, outResp)
-			w.WriteHeader(outResp.StatusCode)
-			if _, err = io.Copy(w, outResp.Body); err != nil {
-				logger.Error("failed to write error response", slog.String("error", err.Error()))
-			}
-		} else {
-			// Non-streaming mode: read full response, fix bugs, then write
-			responseBody, err := io.ReadAll(outResp.Body)
-			if err != nil {
-				logger.Error("failed to read response body", slog.String("error", err.Error()))
-				httpError(ctx, w, http.StatusInternalServerError)
-				return
-			}
-
-			// Only attempt JSON fixes on success responses; pass through errors as-is
-			if outResp.StatusCode >= 200 && outResp.StatusCode < 300 {
-				responseBody = fixNonStreamingResponse(responseBody, think, virtualModel, logger)
-			} else {
-				logger.Warn("backend returned error for non-streaming request, passing through raw response",
-					slog.Int("status", outResp.StatusCode),
-				)
-			}
-
-			copyHeaders(w, outResp)
-			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
-			w.WriteHeader(outResp.StatusCode)
-			if _, err = w.Write(responseBody); err != nil {
-				logger.Error("failed to write response", slog.String("error", err.Error()))
-			}
-		}
+		relayJSONResponse(ctx, w, outResp, stream,
+			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
+			func(event []byte) []byte { return fixResponsesSSEEvent(event, profile.Name, logger) },
+			logger,
+		)
 	}
 }
 
-// fixNonStreamingResponse fixes the non-streaming response in a single JSON pass:
-//   - Replaces the backend model name with the virtual model name
-//   - When think=false, moves misplaced reasoning_content/reasoning to content (vLLM bug)
-func fixNonStreamingResponse(responseBody []byte, think bool, virtualModel string, logger *slog.Logger) []byte {
-	var data map[string]any
-	if err := json.Unmarshal(responseBody, &data); err != nil {
-		return responseBody
-	}
-
-	modified := false
-
-	// Fix model name
-	if modelStr, ok := data["model"].(string); ok {
-		logger.Debug("fixing model name in response",
-			slog.String("original", modelStr),
-			slog.String("replacement", virtualModel),
-		)
-		data["model"] = virtualModel
-		modified = true
-	}
-
-	// Fix vLLM bug: non-thinking responses incorrectly placed in reasoning_content/reasoning
-	if !think {
-		if fixReasoningContentBug(data, logger) {
-			modified = true
+// legacyCompletions handles POST /v1/completions. Raw prompt completions apply no chat
+// template and have no reasoning channel, so the proxy only validates the virtual model
+// name, swaps it for the served one, and fixes the model name in the response.
+func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
+		ctx := r.Context()
+		data, statusCode := readJSONObject(w, r, logger)
+		if statusCode != 0 {
+			httpError(ctx, w, statusCode)
+			return
 		}
+		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
+		if !ok {
+			return
+		}
+		stream := isStreaming(data)
+		logger.Info("legacy completions model matched",
+			slog.String("virtual_model", profile.Name),
+			slog.String("served_model", cfg.ServedModelName),
+		)
+		// Swap the model name, keep everything else
+		data["model"] = cfg.ServedModelName
+		requestBody, err := json.Marshal(data)
+		if err != nil {
+			logger.Error("failed to marshal request body", slog.Any("error", err))
+			httpError(ctx, w, http.StatusInternalServerError)
+			return
+		}
+		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
+		modifiedRequests.Add(1)
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
+		if outResp == nil {
+			return
+		}
+		defer outResp.Body.Close()
+		relayJSONResponse(ctx, w, outResp, stream,
+			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
+			func(event []byte) []byte { return fixModelNameInSSE(event, profile.Name, logger) },
+			logger,
+		)
 	}
+}
 
-	if !modified {
+// fixModelNameInResponse sets a JSON object response's string model member to the virtual
+// model name. Every other member is left as it is, and a body that is not a JSON object
+// (or has no string model member) is returned unchanged.
+func fixModelNameInResponse(responseBody []byte, virtualModel string, logger *slog.Logger) []byte {
+	data, err := parseJSONObject(responseBody)
+	if err != nil {
 		return responseBody
 	}
-
+	modelName, isString := data["model"].(string)
+	if !isString {
+		return responseBody
+	}
+	logger.Debug("fixing model name in response",
+		slog.String("original", modelName),
+		slog.String("replacement", virtualModel),
+	)
+	data["model"] = virtualModel
 	fixedBody, err := json.Marshal(data)
 	if err != nil {
 		logger.Error("failed to marshal fixed response body", slog.Any("error", err))
@@ -571,179 +314,160 @@ func fixNonStreamingResponse(responseBody []byte, think bool, virtualModel strin
 	return fixedBody
 }
 
-// fixReasoningContentBug fixes a vLLM bug where non-thinking responses have content
-// incorrectly placed in reasoning_content/reasoning instead of content.
-// Operates in-place on a parsed Chat Completions response map. Returns true if any fix was applied.
-func fixReasoningContentBug(data map[string]any, logger *slog.Logger) bool {
-	choices, ok := data["choices"].([]any)
-	if !ok {
-		return false
+// rewriteChatResponse rewrites a non-streaming /v1/chat/completions response body: the
+// string model member becomes the virtual model name, and every choice message carries
+// the reasoning mirror. A body that is not a JSON object is returned unchanged.
+func rewriteChatResponse(responseBody []byte, virtualModel string, logger *slog.Logger) []byte {
+	data, err := parseJSONObject(responseBody)
+	if err != nil {
+		return responseBody
 	}
-
-	fixed := false
-	for i, choice := range choices {
-		choiceMap, ok := choice.(map[string]any)
-		if !ok {
-			continue
-		}
-
-		message, ok := choiceMap["message"].(map[string]any)
-		if !ok {
-			continue
-		}
-
-		// Check if content is empty/missing and reasoning_content or reasoning exists
-		var content string
-		var hasContent bool
-		if contentVal, exists := message["content"]; exists {
-			if contentStr, ok := contentVal.(string); ok {
-				content = contentStr
-				hasContent = true
-			}
-		}
-		reasoningContent, hasReasoningContent := message["reasoning_content"].(string)
-		reasoning, hasReasoning := message["reasoning"].(string)
-
-		if (!hasContent || content == "") && (hasReasoningContent || hasReasoning) {
-			var reasoningText string
-			var reasoningSource string
-			if hasReasoningContent && reasoningContent != "" {
-				reasoningText = reasoningContent
-				reasoningSource = "reasoning_content"
-			} else if hasReasoning && reasoning != "" {
-				reasoningText = reasoning
-				reasoningSource = "reasoning"
-			}
-
-			if reasoningText != "" {
-				message["content"] = reasoningText
-				delete(message, "reasoning_content")
-				delete(message, "reasoning")
-				choiceMap["message"] = message
-				choices[i] = choiceMap
-				fixed = true
-				logger.Info("vLLM response fixed: moved reasoning content to content field",
-					slog.String("source_field", reasoningSource),
-					slog.Int("choice_index", i),
-				)
-			}
-		}
-	}
-	return fixed
-}
-
-// streamResponse streams SSE events from backend to client, fixing model name in all events.
-// Note: no explicit Flush() call is needed here — the httplog middleware wraps the ResponseWriter
-// and auto-flushes on every Write() when Content-Type is a streamable type (e.g. text/event-stream).
-func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, virtualModel string, logger *slog.Logger) error {
-	buf := make([]byte, 0, 4096)
-	temp := make([]byte, 4096)
-
-	for {
-		n, err := backendBody.Read(temp)
-		if n > 0 {
-			buf = append(buf, temp[:n]...)
-		}
-		if err != nil && err != io.EOF {
-			return err
-		}
-
-		// Guard against unbounded buffer growth from malformed streams
-		if len(buf) > maxSSEEventSize {
-			return fmt.Errorf("SSE buffer exceeded maximum size (%d bytes)", maxSSEEventSize)
-		}
-
-		// Process complete SSE events (separated by double newline)
-		for {
-			idx := bytes.Index(buf, []byte("\n\n"))
-			if idx == -1 {
-				break // Need more data
-			}
-
-			event := buf[:idx+2] // Include the \n\n
-			buf = buf[idx+2:]
-
-			// Fix model name in ALL data events (backend includes model in every chunk)
-			event = fixModelNameInSSE(event, virtualModel, logger)
-
-			if _, werr := w.Write(event); werr != nil {
-				return werr
-			}
-		}
-
-		// Compact buffer to release consumed prefix memory
-		if cap(buf) > 4096 && len(buf) < cap(buf)/2 {
-			buf = append(make([]byte, 0, len(buf)), buf...)
-		}
-
-		if err == io.EOF {
-			// Attempt to fix model name in any remaining data before writing
-			if len(buf) > 0 {
-				buf = fixModelNameInSSE(buf, virtualModel, logger)
-				if _, werr := w.Write(buf); werr != nil {
-					return werr
-				}
-			}
-			return nil
-		}
-	}
-}
-
-// fixModelNameInSSE fixes the model field in an SSE event while preserving
-// all SSE fields (id:, event:, retry:, etc.). Only the data: line containing
-// JSON with a model field is modified.
-func fixModelNameInSSE(event []byte, virtualModel string, logger *slog.Logger) []byte {
-	// Split event into lines, preserving structure
-	// Event includes trailing \n\n — trim it for processing, re-add at end
-	trimmed := bytes.TrimRight(event, "\n")
-	var lines [][]byte
-	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
-		lines = append(lines, line)
-	}
-
 	modified := false
-	for i, line := range lines {
-		if !bytes.HasPrefix(line, []byte("data: ")) {
-			continue
-		}
-
-		jsonPart := bytes.TrimSpace(line[6:])
-
-		// Skip [DONE] or empty data lines
-		if len(jsonPart) == 0 || bytes.Equal(jsonPart, []byte("[DONE]")) {
-			continue
-		}
-
-		// Try to parse and fix
-		var data map[string]any
-		if err := json.Unmarshal(jsonPart, &data); err != nil {
-			continue
-		}
-
-		if modelStr, ok := data["model"].(string); ok {
-			logger.Debug("fixing model name in streaming event",
-				slog.String("original", modelStr),
-				slog.String("replacement", virtualModel),
-			)
-			data["model"] = virtualModel
-
-			fixedJSON, err := json.Marshal(data)
-			if err != nil {
-				logger.Error("failed to marshal streaming event", slog.Any("error", err))
+	if modelName, isString := data["model"].(string); isString {
+		logger.Debug("fixing model name in response",
+			slog.String("original", modelName),
+			slog.String("replacement", virtualModel),
+		)
+		data["model"] = virtualModel
+		modified = true
+	}
+	if choices, isArray := data["choices"].([]any); isArray {
+		for _, rawChoice := range choices {
+			choice, isObject := rawChoice.(map[string]any)
+			if !isObject {
 				continue
 			}
-
-			lines[i] = append([]byte("data: "), fixedJSON...)
-			modified = true
+			message, isObject := choice["message"].(map[string]any)
+			if !isObject {
+				continue
+			}
+			if mirrorResponseReasoning(message) {
+				modified = true
+			}
 		}
 	}
-
 	if !modified {
-		return event
+		return responseBody
 	}
+	fixedBody, err := json.Marshal(data)
+	if err != nil {
+		logger.Error("failed to marshal fixed response body", slog.Any("error", err))
+		return responseBody
+	}
+	return fixedBody
+}
 
-	// Reassemble event with original \n\n terminator
-	result := bytes.Join(lines, []byte("\n"))
-	result = append(result, []byte("\n\n")...)
-	return result
+// rewriteModelPayload sets a Chat Completions stream chunk's model member to the virtual
+// model name. It accepts only a JSON object payload carrying a string model member.
+func rewriteModelPayload(payload []byte, virtualModel string, logger *slog.Logger) ([]byte, bool) {
+	data, err := parseJSONObject(payload)
+	if err != nil {
+		return nil, false
+	}
+	modelName, isString := data["model"].(string)
+	if !isString {
+		return nil, false
+	}
+	logger.Debug("fixing model name in streaming event",
+		slog.String("original", modelName),
+		slog.String("replacement", virtualModel),
+	)
+	data["model"] = virtualModel
+	rewritten, err := json.Marshal(data)
+	if err != nil {
+		logger.Error("failed to marshal streaming event", slog.Any("error", err))
+		return nil, false
+	}
+	return rewritten, true
+}
+
+// rewriteChatPayload rewrites a Chat Completions stream chunk: the model member becomes
+// the virtual model name and every choice delta carries the reasoning mirror.
+func rewriteChatPayload(payload []byte, virtualModel string, logger *slog.Logger) ([]byte, bool) {
+	data, err := parseJSONObject(payload)
+	if err != nil {
+		return nil, false
+	}
+	modelName, isString := data["model"].(string)
+	if !isString {
+		return nil, false
+	}
+	logger.Debug("fixing model name in streaming event",
+		slog.String("original", modelName),
+		slog.String("replacement", virtualModel),
+	)
+	data["model"] = virtualModel
+	if choices, isArray := data["choices"].([]any); isArray {
+		for _, rawChoice := range choices {
+			choice, isObject := rawChoice.(map[string]any)
+			if !isObject {
+				continue
+			}
+			delta, isObject := choice["delta"].(map[string]any)
+			if !isObject {
+				continue
+			}
+			mirrorResponseReasoning(delta)
+		}
+	}
+	rewritten, err := json.Marshal(data)
+	if err != nil {
+		logger.Error("failed to marshal streaming event", slog.Any("error", err))
+		return nil, false
+	}
+	return rewritten, true
+}
+
+// rewriteResponsesPayload sets the model member of a /v1/responses stream event's
+// response object to the virtual model name. It accepts only a JSON object payload whose
+// response member is an object carrying a string model member.
+func rewriteResponsesPayload(payload []byte, virtualModel string, logger *slog.Logger) ([]byte, bool) {
+	data, err := parseJSONObject(payload)
+	if err != nil {
+		return nil, false
+	}
+	response, isObject := data["response"].(map[string]any)
+	if !isObject {
+		return nil, false
+	}
+	modelName, isString := response["model"].(string)
+	if !isString {
+		return nil, false
+	}
+	logger.Debug("fixing model name in streaming event",
+		slog.String("original", modelName),
+		slog.String("replacement", virtualModel),
+	)
+	response["model"] = virtualModel
+	rewritten, err := json.Marshal(data)
+	if err != nil {
+		logger.Error("failed to marshal streaming event", slog.Any("error", err))
+		return nil, false
+	}
+	return rewritten, true
+}
+
+// fixModelNameInSSE fixes the model member in an SSE event of a /v1/completions stream
+// while preserving all SSE fields (id:, event:, retry:, etc.). Only data lines whose
+// payload is a JSON object with a string model member are modified.
+func fixModelNameInSSE(event []byte, virtualModel string, logger *slog.Logger) []byte {
+	return rewriteSSEEvent(event, func(payload []byte) ([]byte, bool) {
+		return rewriteModelPayload(payload, virtualModel, logger)
+	})
+}
+
+// fixChatSSEEvent rewrites a /v1/chat/completions SSE event: the model member becomes the
+// virtual model name and every choice delta carries the reasoning mirror.
+func fixChatSSEEvent(event []byte, virtualModel string, logger *slog.Logger) []byte {
+	return rewriteSSEEvent(event, func(payload []byte) ([]byte, bool) {
+		return rewriteChatPayload(payload, virtualModel, logger)
+	})
+}
+
+// fixResponsesSSEEvent rewrites a /v1/responses SSE event: the response object's model
+// member becomes the virtual model name.
+func fixResponsesSSEEvent(event []byte, virtualModel string, logger *slog.Logger) []byte {
+	return rewriteSSEEvent(event, func(payload []byte) ([]byte, bool) {
+		return rewriteResponsesPayload(payload, virtualModel, logger)
+	})
 }

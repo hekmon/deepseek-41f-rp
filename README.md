@@ -1,53 +1,57 @@
-# DeepSeek 4.1 Flash Reverse Proxy
+# DeepSeek v4.1 Flash Reverse Proxy
 
-Use every official Qwen 3.8 mode — **without changing your OpenAI clients**.
+Use every DeepSeek v4.1 Flash reasoning mode — **without changing your OpenAI clients**.
 
-Qwen 3.8 natively supports several runtime modes (instruct, thinking, preserve thinking) and three reasoning effort levels. Activating them requires sending vendor-specific parameters such as `chat_template_kwargs`, which most standard OpenAI clients do not expose.
+DeepSeek v4.1 Flash reasons by default and its chat template takes a numeric reasoning effort that decides how much thinking it does. Activating a given effort normally requires sending vendor-specific parameters such as `chat_template_kwargs`, which most OpenAI clients do not expose.
 
-**deepseek-41f-rp** is a lightweight HTTP reverse proxy designed specifically to sit **in front of a vLLM backend serving Qwen 3.8**. It exposes each official Qwen 3.8 mode as a distinct virtual model name. Your client simply picks the model — the proxy automatically injects the correct `chat_template_kwargs`, sampling parameters, and reasoning effort required by the backend.
+**deepseek-41f-rp** is a lightweight HTTP reverse proxy designed to sit **in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash** (a vLLM gateway or Basalt). It exposes each reasoning mode as a distinct virtual model name. Your client simply picks the model — the proxy writes the single reasoning effort member the backend honours, strips the effort and thinking members the client sent, and reports the virtual model name back.
 
 ## Scope
 
-This proxy is designed for Qwen 3.8's Chat Completions and Legacy Completions APIs.
+The proxy covers the Chat Completions, Responses, Completions, Tokenize and Models APIs.
 
 ## Architecture & Design Philosophy
 
-This proxy is a **vLLM enhancement layer**. It sits directly in front of a vLLM instance to inject Qwen 3.8-specific parameters, but otherwise preserves native vLLM behavior. It does not terminate TLS, authenticate clients, or rate limit, but it passes all headers—including `Authorization`—through to vLLM untouched. It shares vLLM's exposure boundary: do not expose this proxy to any network you would not expose vLLM itself to.
+This proxy is an **adaptation layer**. It sits directly in front of an inference server to inject the DeepSeek-specific reasoning parameters, but otherwise preserves native backend behaviour. It does not terminate TLS, authenticate clients, or rate limit, but it passes all headers—including `Authorization`—through to the backend untouched. It shares the backend's exposure boundary: do not expose this proxy to any network you would not expose the backend itself to.
 
 - **No artificial timeouts:** LLM inference duration is inherently unpredictable. The proxy does not impose global request or response timeouts. Client disconnects cancel the request context, which propagates upstream immediately.
-- **Full body materialization:** Request bodies are always read entirely into memory to allow JSON rewriting. Non-streaming responses are also read in full to apply model-name fixes and vLLM bug workarounds. Streaming responses are processed incrementally (event by event) and are not held in memory.
-- **Single-target only:** The proxy forwards to one vLLM backend. It is not a load balancer.
+- **Full body materialization:** Request bodies are read entirely into memory to allow JSON rewriting (100 MiB of body are accepted on `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions` and `POST /tokenize`, and a larger body is refused with HTTP 413). Non-streaming responses are also read in full to rewrite the model name and the reasoning fields. Streaming responses are processed incrementally (event by event, 10 MiB per event) and are not held in memory.
+- **Single-target only:** The proxy forwards to one backend. It is not a load balancer.
+- **Backend-agnostic:** The same mechanism works on vLLM and on Basalt: the reasonings the backends report in their payloads (`reasoning`/`reasoning_content`, the `models` key, `response.model`) drive the rewrites, so no backend flag is needed. Request paths are forwarded as they are; `-target` is only the origin.
 
 ## Core Functionality
 
 This proxy's primary purpose is to:
 
-1. **Expose Qwen 3.8's official modes as virtual model names**, so no client-side change is required:
-   - **Auto model** (enabled via `-enable-auto-model`):
-     - `deepseek41f-auto` — derives the mode (and its sampling defaults) from the request, for clients that can only express `reasoning_effort`
-   - **Up to 3 base models** (instruct can be disabled via `-no-instruct`):
-     - `deepseek41f-instruct` — Native instruct mode (no reasoning)
-     - `deepseek41f-thinking` — Native thinking mode, `reasoning_effort` controllable by the client
-     - `deepseek41f-thinking-preserve` — Native thinking mode with historical thinking preservation, `reasoning_effort` controllable by the client
-   - **6 optional pre-configured models** (enabled via `-enable-extended-models`):
-     - `deepseek41f-thinking-low`, `deepseek41f-thinking-medium`, `deepseek41f-thinking-xhigh`
-     - `deepseek41f-thinking-preserve-low`, `deepseek41f-thinking-preserve-medium`, `deepseek41f-thinking-preserve-xhigh`
-   - The prefix (`deepseek41f`) is customizable via `-virtual-model-prefix` to differentiate deployments when running multiple Qwen 3.8 variants.
-2. **Apply the official Qwen 3.8 sampling defaults** automatically for the selected mode:
-   - **Thinking modes**: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`
-   - **Instruct mode**: `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5`, `repetition_penalty=1.0`
-3. **Activate the native thinking behavior** by injecting the `chat_template_kwargs` that Qwen 3.8 expects at runtime:
-   - `enable_thinking=true` for thinking modes
-   - `enable_thinking=false` for instruct modes
-   - `preserve_thinking=true` for preserve-thinking modes
-   - The auto model is the exception on the chat path: it never writes `enable_thinking` there (vLLM derives it from `reasoning_effort`) and only pins `preserve_thinking`. On `/tokenize` it *does* pin the derived value, because that endpoint never runs vLLM's derivation.
-4. **Enforce the official reasoning effort** on pre-configured models:
-   - When a pre-configured model is called (e.g., `deepseek41f-thinking-low`), the proxy **always overrides** any client-provided `reasoning_effort` with the official value.
-   - For base thinking models (`deepseek41f-thinking`, `deepseek41f-thinking-preserve`), the proxy **does not touch** `reasoning_effort` — if the client sends a value it is passed through unchanged; if it is absent the backend applies its own default.
-5. **Rewrite the model name** to the actual backend model name (e.g., `Qwen/Qwen3.8-27B`) before forwarding to vLLM
-6. **Fix vLLM response bugs** where non-thinking, non-streaming responses incorrectly place content in `reasoning_content` or `reasoning` fields instead of `content`
-7. **Enrich `/v1/models` endpoint** by fetching backend models and exposing virtual models with the same metadata (permissions, max_model_len, etc.)
-8. **Provide a `/tokenize` endpoint** that reproduces what the chat endpoint will render — model name, `chat_template_kwargs` (`enable_thinking`, `preserve_thinking`, `reasoning_effort`) and preserved thinking history — so its count matches `usage.prompt_tokens` (see [Token Counting](#token-counting))
+1. **Expose DeepSeek v4.1 Flash's reasoning modes as virtual model names**, so no client-side change is required:
+   - **`<prefix>`** — the base model: the reasoning effort follows the client's `reasoning_effort` (or the request's `reasoning.effort`), with the midpoint effort applied when the client sends none.
+   - **With `-enable-extended-models`**, six fixed-level models and the non-reasoning model are added:
+     - `<prefix>-instruct` — reasoning off, whatever the client asks for
+     - `<prefix>-thinking-minimal`, `<prefix>-thinking-low`, `<prefix>-thinking-medium`, `<prefix>-thinking-high`, `<prefix>-thinking-xhigh`, `<prefix>-thinking-max` — one fixed reasoning effort each
+   - The prefix (`deepseek41f`) is customizable via `-virtual-model-prefix` to differentiate deployments.
+2. **Send one reasoning effort member in the numeric form the backends accept.** The ladder levels are sent as numbers, because each backend resolves the named labels differently on its own:
+
+   | Level | Value sent |
+   |-------|-----------|
+   | `minimal` | `18` |
+   | `low` | `27` |
+   | `medium` | `50` (also the default when the client sends no effort) |
+   | `high` | `61` |
+   | `xhigh` | `84` |
+   | `max` | `100` |
+
+   A client may also send a canonical integer between 1 and 100 as a string (`"7"`, `"100"`), which is passed as that integer. Anything else — an unknown string, `0`, `101`, `018`, a JSON number, a boolean, `null`, an array or an object — is refused with HTTP 400 and never reaches the backend.
+3. **Remove every client effort and thinking member before writing its own.** Both spellings are removed at the top level (`reasoning_effort`, `enable_thinking`, `thinking`) and inside `chat_template_kwargs`, so the two backends can never disagree about which field wins. Every other `chat_template_kwargs` member the client sent is kept.
+   - On `/v1/chat/completions` the value goes to `chat_template_kwargs.reasoning_effort`: a JSON number for a level, and the off value as a JSON string for reasoning off.
+   - On `/v1/responses` the value goes to `reasoning.effort`, as a JSON string in every case. Other members of the client's `reasoning` object are preserved; an absent or `null` `reasoning` member is treated as an empty object, and a `reasoning` member that is not an object is refused with HTTP 400.
+4. **Reasoning off** is asked for by the client with either of the two spellings `none` and `chat`, by selecting `<prefix>-instruct`, or by a `null`-free `reasoning.effort` of `none`/`chat`. The proxy writes **one** value to the backend: `none` by default, or `chat` — the chat template's own value — when `-chat-reasoning-effort` is set.
+5. **Apply the recommended sampling values** for every virtual model on `/v1/chat/completions` and `/v1/responses`: `temperature` 1.0 and `top_p` 1.0. By default only the members the client omitted are filled; with `-enforce-sampling-params` both are always set. No other sampling member is added or changed.
+6. **Mirror the two reasoning fields** so that a client finds them whichever one it reads:
+   - **Responses:** when the backend reported a non-empty `reasoning_content` or `reasoning`, both members carry that same string (`reasoning_content` wins if both are non-empty). When there is no reasoning at all, neither member is present, so clients do not render an empty thinking block.
+   - **Request messages:** a message carrying a non-empty `reasoning_content` and no `reasoning` gets `reasoning` with the same string, and the other way round. A message with both, with neither, or with an empty or non-string value is left alone.
+7. **Rewrite the model name** to the actual backend model name before forwarding, and back to the virtual model name in the response — including every chunk of a streamed response, and `response.model` on the Responses API streams.
+8. **Enrich `/v1/models`** by fetching the backend model list and exposing one entry per virtual model, with the metadata of the served model and an adapted `reasoning` object (see below).
+9. **Provide a `/tokenize` endpoint** that reproduces what the chat endpoint will render — the same model, effort members and reasoning mirror — so its count matches `usage.prompt_tokens` where the backend supports chat-aware tokenization.
 
 ## Installation
 
@@ -62,242 +66,181 @@ go build -o deepseek-41f-rp .
 ```bash
 ./deepseek-41f-rp \
   -target "http://127.0.0.1:8000" \
-  -served-model "Qwen/Qwen3.8-27B" \
-  -virtual-model-prefix "deepseek41f-27B" \
-  -enable-auto-model \
+  -served-model "deepseek-ai/DeepSeek-V4.1-Flash" \
+  -virtual-model-prefix "deepseek41f" \
   -enable-extended-models
 ```
-
-For the 2.4T-A95B variant (max model):
-
-```bash
-./deepseek-41f-rp \
-  -target "http://127.0.0.1:8000" \
-  -served-model "Qwen/Qwen3.8-2.4T-A95B" \
-  -virtual-model-prefix "deepseek41f-2.4T" \
-  -no-instruct \
-  -enable-extended-models
-```
-
-> ⚠️ **Max model (2.4T-A95B) strongly recommends keeping thinking enabled.** Disabling thinking on this variant is not supported and produces poor results. Always use `-no-instruct` when proxying the max model so that clients cannot accidentally select an instruct (non-thinking) profile.
 
 Or using environment variables:
 
 ```bash
 export DEEPSEEK41F_RP_TARGET="http://127.0.0.1:8000"
-export DEEPSEEK41F_RP_SERVED_MODEL_NAME="Qwen/Qwen3.8-27B"
+export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
 export DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS="true"
 ./deepseek-41f-rp
 ```
 
 ## Configuration
 
-Configure the proxy using command-line flags or environment variables:
+Configure the proxy using command-line flags or environment variables. A set environment variable always wins over the flag value: `-served-model` reads `DEEPSEEK41F_RP_SERVED_MODEL_NAME`, every other flag reads `DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>`. An environment variable set to the empty string overrides a string flag with the empty string, while an empty or unparseable value for an integer or boolean flag is an error at startup.
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|
 | `-listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
-| `-port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on |
-| `-target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend target URL |
-| `-loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR) |
+| `-port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on (1–65535) |
+| `-target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend origin |
+| `-loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
 | `-served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name to use in outgoing requests |
-| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Expose the 6 pre-configured models (low/medium/xhigh) |
-| `-enable-auto-model` | `DEEPSEEK41F_RP_ENABLE_AUTO_MODEL` | `false` | Expose the mode-deriving `<prefix>-auto` model |
-| `-sampling-params` | `DEEPSEEK41F_RP_SAMPLING_PARAMS` | `fill` | Sampling policy for every virtual model: `off`, `fill`, or `enforce` |
-| `-auto-sampling-params` | `DEEPSEEK41F_RP_AUTO_SAMPLING_PARAMS` | (same as `-sampling-params`) | Sampling policy for `<prefix>-auto` only |
-| `-auto-preserve-thinking` | `DEEPSEEK41F_RP_AUTO_PRESERVE_THINKING` | `true` | Pin `preserve_thinking` on `<prefix>-auto` (set to `false` for compact context) |
-| `-enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | **Deprecated**: `true` maps to `-sampling-params=enforce`, `false` to `fill` |
-| `-virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for virtual model names (e.g. `deepseek41f-27B`) |
-| `-no-instruct` | `DEEPSEEK41F_RP_NO_INSTRUCT` | `false` | Disable the instruct virtual model. **Required for the 2.4T-A95B max model**, which does not support instruct mode and recommends keeping thinking enabled. |
+| `-virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for virtual model names |
+| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Expose `<prefix>-instruct` and the six `<prefix>-thinking-<level>` models |
+| `-enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: only fill the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
+| `-chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: send `none` for reasoning off. `true`: send the chat template's own value `chat` |
 
-### Virtual Model Layers
+The proxy refuses to start with an empty served model name, an empty virtual model prefix, an empty listen address, an empty target, an empty log level, or a port outside 1–65535.
 
-All virtual models are named `<prefix>-<suffix>` and come in three layers:
+### Virtual Models
 
-| Layer | Models | Mode | `reasoning_effort` |
-|-------|--------|------|--------------------|
-| auto | `<prefix>-auto` | derived per request | read to select the mode, forwarded untouched |
-| fixed | `<prefix>-instruct`, `<prefix>-thinking`, `<prefix>-thinking-preserve` | pinned | passed through (thinking), ignored (instruct) |
-| optional fixed | `<prefix>-thinking[-preserve]-{low,medium,xhigh}` | pinned | pinned (immutable) |
+With `-enable-extended-models=false` the registry holds exactly one model, the base model `<prefix>`. With `-enable-extended-models=true` it holds eight:
 
-### Virtual Model Behavior
+| Model | Reasoning effort |
+|-------|------------------|
+| `<prefix>` | from the request; `50` when the request carries none; `none` for a request that asks for reasoning off |
+| `<prefix>-instruct` | `none` (or `chat` with `-chat-reasoning-effort`), whatever the request asked for |
+| `<prefix>-thinking-minimal` | `18` |
+| `<prefix>-thinking-low` | `27` |
+| `<prefix>-thinking-medium` | `50` |
+| `<prefix>-thinking-high` | `61` |
+| `<prefix>-thinking-xhigh` | `84` |
+| `<prefix>-thinking-max` | `100` |
 
-#### Auto Model (requires `-enable-auto-model`)
+A fixed model ignores the effort in the request entirely — a valid value, an invalid value and no value at all all give the model's own effort, and an invalid value is *not* refused there (only the base model validates its effort input).
 
-`<prefix>-auto` targets clients that can express `reasoning_effort` but cannot send `chat_template_kwargs` (typically OpenAI SDK users). The proxy derives the Qwen mode from the request and applies the matching sampling defaults.
+**Golden rule:** a fixed model always uses its own reasoning effort. This allows clients that cannot express a reasoning effort to reach a predefined reasoning profile by simply selecting the model.
 
-Resolution order:
+### Request Routing
 
-1. `chat_template_kwargs.enable_thinking`, when present and boolean, wins: `true` → thinking, `false` → instruct. A non-boolean value is ignored.
-2. Otherwise, `reasoning_effort: "none"` → instruct mode.
-3. Otherwise → thinking mode.
+- **`POST /v1/chat/completions`**: virtual model validated and swapped; effort members rewritten as `chat_template_kwargs.reasoning_effort`; `temperature`/`top_p` applied; request reasoning mirrored. Non-streaming responses get the model name and the reasoning mirror; streams are rewritten event by event.
+- **`POST /v1/responses`**: virtual model validated and swapped; effort members rewritten as `reasoning.effort`; `temperature`/`top_p` applied. Responses carry their effort in the `reasoning` object; nothing else of the Responses API is touched (`input`, `tools`, `instructions`, `previous_response_id`, ... are forwarded untouched) and the request reasoning mirror does not apply.
+- **`POST /v1/completions`**: text completions have no chat template and no reasoning channel, so the virtual model is validated, the model name swapped and the model name fixed in the response. Nothing else is touched: no effort member is stripped, changed or added.
+- **`POST /tokenize`**: a request whose body carries a `messages` array and names a virtual model gets the chat transforms (model swap, effort members as `chat_template_kwargs.reasoning_effort`, request reasoning mirror). Any other body — a raw `prompt`, `content`, or a `messages` that is not an array — only gets the model name. A `model` member that is absent or empty is accepted and replaced by the served model; a present `model` that is not a string, or a non-empty string that is not a virtual model, is refused with HTTP 400.
+- **`GET /v1/models`**: the backend model list enriched with the virtual models.
+- **`GET /health`**: `{"status":"healthy"}`.
+- **All other paths**: forwarded to the backend with their method, path, query, headers and body unchanged; the backend's status, headers and body come back unchanged.
 
-| Resolved mode | `enable_thinking` (chat) | `enable_thinking` (`/tokenize`) | `preserve_thinking` | Sampling |
-|---------------|--------------------------|---------------------------------|---------------------|----------|
-| thinking (default, or `effort` ≠ `none`) | **never written by the proxy** | pinned to `true` | `true` by default | Thinking |
-| instruct (`effort: none`, or `enable_thinking: false`) | **never written by the proxy** | pinned to `false` | `true` by default | Instruct |
+A request body that is not a single JSON object — including the JSON value `null` — is refused with HTTP 400 on the four JSON POST routes, before anything else is looked at. A missing, non-string or unknown `model` on `/v1/chat/completions`, `/v1/responses` or `/v1/completions` is refused with HTTP 400, and no request is made to the backend.
 
-On the chat path the proxy **must not** write `enable_thinking`: vLLM derives it itself (`enable_thinking = reasoning_effort != "none"`), and injecting it re-creates the `thinking + none → 400` trap. The proxy only fixes sampling parameters there.
+### `chat_template_kwargs` Must Be an Object
 
-On `/tokenize` the opposite is required: vLLM only applies that derivation inside `build_chat_params`, which `/tokenize` never runs, so an unpinned `enable_thinking` makes it render a *thinking* prompt for an instruct request (a 53-vs-13 token gap on a one-turn conversation). The invariant that matters is therefore not "identical kwargs" but **identical rendered prompt**: same messages, same `preserve_thinking`, and an `enable_thinking` that reflects the mode the chat path's backend would derive.
+On `/v1/chat/completions`, on `/v1/responses`, and on a `/tokenize` messages-form request naming a virtual model, a `chat_template_kwargs` member that is present and is neither a JSON object nor JSON `null` is refused with HTTP 400. A `null` value is accepted and treated as an empty object.
 
-`preserve_thinking` is pinned to `true` by default, for three reasons:
+### Sampling Parameters
 
-1. **It is the vendor default.** The Qwen 3.8 template treats an undefined `preserve_thinking` as `true`. A model named *auto* should adapt sampling, not silently change prompt semantics, otherwise it behaves differently from raw vLLM in a way clients cannot anticipate.
-2. **It keeps the prefix cache warm.** With `true`, turn N+1 contains turn N's assistant message byte-identically (thinking included), so the backend reuses the cached prefix and only pre-fills the new user turn. With `false` the prompt diverges at the start of the last assistant message, forcing a re-prefill of the assistant content *plus* the new user turn on **every** follow-up.
-3. **It does not duplicate an existing option.** `<prefix>-thinking` already means interleaved (thinking stripped between turns) and `<prefix>-thinking-preserve` means preserved; `-auto` is raw vLLM behaviour plus adapted sampling.
+| `-enforce-sampling-params` | Behaviour |
+|----------------------------|-----------|
+| `false` (default) | set `temperature` 1.0 and `top_p` 1.0 only when the client omitted them |
+| `true` | always set `temperature` 1.0 and `top_p` 1.0 |
 
-Pinning it is legal whatever the mode, because vLLM's contradiction guard only inspects `enable_thinking`. Pass `-auto-preserve-thinking=false` (or `DEEPSEEK41F_RP_AUTO_PRESERVE_THINKING=false`) when compact context matters more than cache reuse.
+Only those two members are ever written, on `/v1/chat/completions` and `/v1/responses`, for every virtual model. Any other sampling member the client sent is forwarded untouched.
 
-`/tokenize` pins the same `preserve_thinking` value, from the same helper the chat path uses, plus the resolved `enable_thinking` and, when the client sent one, the template-accepted `reasoning_effort`. Together with mirroring preserved thinking history, this makes its count match the chat prompt (see [Token Counting](#token-counting)).
+### Response Rewriting
 
-Edge cases:
+- **Non-streaming `/v1/chat/completions`**: a string `model` member becomes the virtual model name, and every `choices[].message` object gets the reasoning mirror. Everything else is unchanged.
+- **Streaming `/v1/chat/completions`**: every SSE data line whose payload is a JSON object with a string `model` member is rewritten — the `model` becomes the virtual model name and each `choices[].delta` gets the reasoning mirror — and re-serialised as `data: ` followed by its JSON. Every other line (event names, comments such as `: keep-alive`, blank separators, `[DONE]`, and data lines whose payload is not such an object) is relayed unchanged and in order.
+- **`/v1/responses`**: a string top-level `model` member is set to the virtual model name; on a stream, a data line whose payload carries a `response` object with a string `model` member has that `response.model` set, and every other line is relayed unchanged.
+- **`/v1/completions`**: a string top-level `model` member, or a string `model` member of a stream chunk, is set to the virtual model name; nothing else changes.
+- **A success body that is not a JSON object** (on the three completion routes) is relayed to the client byte for byte, with its status and headers.
+- **Backend errors** are relayed unchanged on every route: same status code, same headers with hop-by-hop headers removed, same body bytes. The proxy does not translate backend validation errors.
+- **Hop-by-hop headers** (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`) are never forwarded in either direction.
 
-- **`-no-instruct` + a request resolving to instruct mode** (`reasoning_effort: "none"` or `enable_thinking: false`) → HTTP 400 with an explicit message. Instruct sampling is never applied silently on a deployment without instruct support.
-- **Contradictory request** (`enable_thinking: true` + `reasoning_effort: "none"`) → forwarded untouched, so vLLM's own template validation returns the error. The proxy never changes these semantics.
-- **`/v1/completions`** → same as any other virtual model: the name is validated and swapped, nothing else is touched (no chat template is applied there).
-- **`/tokenize`** → the name is swapped and the request is completed with what the chat template needs (`preserve_thinking`, the derived `enable_thinking`, the template-accepted `reasoning_effort`, and a `reasoning` mirror of preserved thinking history), because vLLM derives none of that on this endpoint. A request the chat path would reject is rejected here too: with `-no-instruct`, an auto request resolving to instruct mode returns HTTP 400 rather than a token budget for an unservable request. The check is mode-based, so it also applies to raw `prompt` tokenization.
+### `/v1/models` Enrichment
 
-#### Base Models
+The proxy fetches `GET /v1/models` from the backend and exposes one entry per virtual model in `data`. Each entry is a clone of the served model's entry with its `id` set to the virtual model name; every other member is copied verbatim, and every other top-level member of the backend body is left as it was.
 
-The instruct model is omitted when `-no-instruct` is set. This is **required for the 2.4T-A95B max model**, which does not support instruct mode and strongly recommends keeping thinking enabled at all times.
+When the served model's entry carries a JSON object `reasoning`, that object is adapted per model class:
 
-| Model | `enable_thinking` | `preserve_thinking` | `reasoning_effort` | Sampling |
-|-------|-------------------|---------------------|--------------------|----------|
-| `<prefix>-instruct` | `false` | — | — | Instruct |
-| `<prefix>-thinking` | `true` | `false` | Client-controlled | Thinking |
-| `<prefix>-thinking-preserve` | `true` | `true` | Client-controlled | Thinking |
+| Entry | `reasoning` |
+|-------|-------------|
+| `<prefix>` | `supported_efforts` = `["none","minimal","low","medium","high","xhigh","max"]`, `default_effort` = `"medium"`, other members preserved |
+| `<prefix>-instruct` | the `reasoning` member is removed |
+| `<prefix>-thinking-<level>` | `supported_efforts` = `[<level>]`, `default_effort` = `<level>`, other members preserved |
 
-#### Extended Models (requires `-enable-extended-models`)
+The proxy only corrects what the backend sends: when the served entry has no `reasoning` member, no entry gains one, and a `reasoning` member that is not a JSON object is copied unchanged. A backend that also lists its models under a top-level `models` member keeps a copy of the adapted list there; a backend without that member gets none.
 
-| Model | `enable_thinking` | `preserve_thinking` | `reasoning_effort` |
-|-------|-------------------|---------------------|--------------------|
-| `<prefix>-thinking-low` | `true` | `false` | `low` (immutable) |
-| `<prefix>-thinking-medium` | `true` | `false` | `medium` (immutable) |
-| `<prefix>-thinking-xhigh` | `true` | `false` | `xhigh` (immutable) |
-| `<prefix>-thinking-preserve-low` | `true` | `true` | `low` (immutable) |
-| `<prefix>-thinking-preserve-medium` | `true` | `true` | `medium` (immutable) |
-| `<prefix>-thinking-preserve-xhigh` | `true` | `true` | `xhigh` (immutable) |
+Edge cases: a backend body with no `data` member, an empty `data` array, or a `data` member that is not an array is relayed unchanged with the backend's status code. A backend `data` list that does not contain the `-served-model` entry is answered with HTTP 502. A success body that is not a JSON object (non-JSON text, an array, `null`) is answered with HTTP 500. Entry order is unspecified, and metadata members are cloned without any normalization (`max_model_len` from vLLM, `context_length`/`basalt`/`kv` from Basalt).
 
-**Golden rule:** extended models are an immutable contract. The proxy always overrides `reasoning_effort` when they are called. This allows clients that do not expose `reasoning_effort` to access predefined reasoning profiles by simply selecting the appropriate model.
+## Known Backend Limitations
 
-### Sampling Parameters Policy
+These are properties of the backends, not of the proxy. The proxy relays what they answer.
 
-`-sampling-params` selects how the official sampling defaults of the detected mode are applied:
-
-| Value | Behaviour |
-|-------|-----------|
-| `off` | never modify sampling parameters |
-| `fill` | set only the keys the client omitted (default) |
-| `enforce` | always overwrite the client's values |
-
-`-auto-sampling-params` overrides the policy for `<prefix>-auto` only, and defaults to the global policy when unset.
-
-The deprecated `-enforce-sampling-params` / `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` option is still honoured: `true` maps to `enforce`, `false` to `fill`. When both options are set, `-sampling-params` wins and a single warning is logged at startup.
-
-## Token Counting
-
-`/tokenize` reproduces the prompt the chat endpoint will render, so its count matches `usage.prompt_tokens`. Three vLLM behaviours have to be compensated, because `/tokenize` only sees `chat_template_kwargs` and never runs the chat path's parameter derivation:
-
-| What the chat path does | What `/tokenize` does on its own | Proxy compensation |
-|---|---|---|
-| derives `enable_thinking = reasoning_effort != "none"` | renders a thinking prompt every time | pins `enable_thinking` from the resolved mode |
-| forwards `reasoning_effort` to the template, which renders an effort directive (the default rendering equals the `xhigh` one, so `low`/`medium`/`none` are shorter) | ignores the top-level `reasoning_effort` | pins `reasoning_effort` in `chat_template_kwargs` |
-| renders `message.reasoning_content` as thinking history | ignores `reasoning_content`; only renders `message.reasoning` | mirrors `reasoning_content` into `reasoning` when thinking history is preserved |
-
-Measured on `qwen3.8-flash-next` served by vLLM 0.33 (chat `prompt_tokens` vs `/tokenize` `count`):
-
-| Payload | chat | `/tokenize` before | `/tokenize` now |
-|---|---|---|---|
-| 1 turn, default | 63 | 63 | 63 |
-| 1 turn, `effort: none` | 23 | 63 | 23 |
-| 1 turn, `effort: low` | 51 | 63 | 51 |
-| 1 turn, `effort: medium` | 21 | 63 | 21 |
-| 3 turns + thinking history, `preserve_thinking=true` | 97 | 95 | 97 |
-| 3 turns + thinking history, `preserve_thinking=false` | 79 | 91 | 79 |
-| raw `prompt`, no `messages` | — | forwarded as-is | forwarded as-is |
-
-Notes:
-
-- Only template-accepted effort values (`low`, `medium`, `xhigh`, `none`) are pinned. `high`, `minimal`, `max` or any custom value is normalized server-side by vLLM's `--reasoning-effort-map`, which the proxy cannot see; injecting such a value into `chat_template_kwargs` makes `/tokenize` answer 400 where the chat path succeeds, so it is left out and the count may be off by one directive.
-- Mirroring never double-counts: `reasoning_content` is kept, an existing `reasoning` field is never overwritten, and the mirror is only added when the mode is thinking with `preserve_thinking` on.
-- This relies on `/tokenize` rendering `message.reasoning`. If a future vLLM changes that, the integration tests below fail rather than silently drifting.
-
-Upstream `/tokenize` should apply the same `enable_thinking` derivation, forward `reasoning_effort` to the template, and render `reasoning_content`; the proxy workaround is a compatibility shim, not a substitute.
-
-## Request Routing
-
-- **`GET /v1/models`**: Enriched (fetches backend models, validates served model, exposes virtual models)
-- **`POST /v1/responses`**: Returns HTTP 501 Not Implemented by design (vLLM's Responses API doesn't support `chat_template_kwargs` needed to configure thinking mode and `preserve_thinking`, which defaults to `true` in Qwen 3.8)
-- **`POST /v1/chat/completions`**: Transformed (sampling params + thinking mode + reasoning effort applied; `<prefix>-auto` additionally derives the mode from `reasoning_effort`)
-- **`POST /v1/completions`**: Model name validated and swapped (no sampling params or thinking mode — raw prompt completions bypass the chat template)
-- **`POST /tokenize`**: Replaces virtual model names with backend model name, injects the `chat_template_kwargs` and message fields that reproduce the chat template rendering (`enable_thinking`, `preserve_thinking`, `reasoning_effort`, and a `reasoning` mirror of preserved thinking history), and forwards to vLLM's `/tokenize`. See [Token Counting](#token-counting) for the measured parity
-- **All other paths**: Passed through unchanged to the backend
+- **`/v1/completions` is raw continuation on both backends.** There is no chat template and no reasoning channel: no think-tag delimiters, no reasoning member in the response, and no reasoning breakdown in `usage` (`completion_tokens_details` is `null` on vLLM, and Basalt returns three bare counters). `reasoning_effort` values such as `none`, `50` and `bogus` return HTTP 200 with an unchanged envelope on both. Output may ramble, repeat or be empty (vLLM returned an empty `text` with `finish_reason: stop` and one completion token for one of two identical calls). Prompt arrays are accepted by vLLM (one response object, one choice per prompt, summed usage) and rejected by Basalt with HTTP 400. The proxy relays the backend response as it is.
+- **`/v1/responses` reasoning effort on vLLM 0.35 fails validation.** vLLM's request schema types `reasoning` as OpenAI's `Reasoning`, whose `effort` is a literal of the seven names `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (`max` only with a recent OpenAI package). The numeric effort strings this proxy sends for the ladder levels — `"18"`, `"27"`, `"50"`, `"61"`, `"84"`, `"100"`, and any client integer effort — therefore fail request validation with HTTP 400, so on vLLM 0.35 only the proxy's off value `none` passes (`chat` is rejected too). This is a backend validation limit: the proxy keeps sending the numeric values, so it works unchanged on a backend that accepts them. Live `/v1/responses` behaviour on that vLLM build was not verified.
+- **Basalt's `/v1/responses` accepts the ladder.** It accepted `none` and `minimal` as reasoning off, and `low`, `medium`, `high`, `xhigh`, `max`, `"50"`, `50` and the numeric strings `"1"`, `"18"`, `"27"`, `"61"`, `"84"`, `"100"` all returned HTTP 200 with the value echoed and reasoning tokens produced; `chat` returned HTTP 400. How the different numeric values affect reasoning depth is unverified.
+- **The `chat` off value is rejected by both backends.** With `-chat-reasoning-effort` true the proxy sends the chat template's own value `chat`, which every endpoint tested refuses: Basalt answers HTTP 400, and vLLM answers HTTP 400 at the top level, HTTP 500 inside `chat_template_kwargs` on `/v1/chat/completions` and HTTP 400 inside `chat_template_kwargs` on `/tokenize`. Leave the option off unless the backend accepts the template's own value.
+- **On Basalt, `/tokenize` is a raw-string tokenizer only.** It accepts `{"content": "..."}` and answers `{"tokens": [...]}` with no `count` field and no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt's `/v1/messages/count_tokens` ignores effort, `chat_template_kwargs` and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`; the proxy provides no chat-prompt token counting there.
+- **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It was measured only on a few payloads (a default request, a request with reasoning off, a request with a low effort, and one with an explicit numeric `chat_template_kwargs.reasoning_effort`), all of which matched. Assistant `reasoning_content`/`reasoning` is not rendered by that endpoint, and there is no guarantee for arbitrary messages, templates or other vLLM versions.
+- **Session affinity is the backend's business.** The proxy forwards every non-hop-by-hop header and every unknown body member unchanged and guarantees no session affinity of its own; whether a backend binds a request to a session is up to that backend.
+- **Reasoning fields are mirrored without inventing any.** A response whose messages carry no reasoning at all is relayed without reasoning members, and a backend error is relayed with its own text.
+- **Transport and stream limits.** There are no global request or response timeouts (a client disconnect propagates upstream); streaming responses are relayed event by event with a 10 MiB per-event buffer; SSE events are split on LF blank lines, so a backend that delimits SSE with CRLF is not covered by the streaming guarantees; a streaming response that fails after its headers were sent ends at the point of failure and the proxy adds no error status or body; a request path that is not in canonical form is answered with HTTP 307 by the router before any handler runs, and `GET` patterns also match `HEAD`.
 
 ## OpenAI SDK Examples
 
-### Auto model (mode derived from reasoning_effort)
+### Base model (the client controls the reasoning effort)
 
-With `-enable-auto-model`, a plain OpenAI client gets the right mode and the right sampling defaults without any vendor-specific parameter:
+Pick the base model and, if you want, a reasoning effort. The proxy writes the numeric effort the backend understands:
 
 ```python
 completion = client.chat.completions.create(
-    model="deepseek41f-auto",
+    model="deepseek41f",
     messages=messages,
-    reasoning_effort="none",  # instruct mode + instruct sampling defaults
+    reasoning_effort="high",   # sent to the backend as chat_template_kwargs.reasoning_effort = 61
     stream=True,
     stream_options={"include_usage": True},
 )
 ```
 
-Omit `reasoning_effort` (or set any other supported level) to get thinking mode with thinking sampling defaults.
+Omit `reasoning_effort` to get the midpoint (`50`). Send `reasoning_effort="none"` for a non-reasoning answer.
 
-### Base model (client controls reasoning_effort)
+### Fixed model (the effort is enforced by the proxy)
 
-When using a base model, the proxy injects `chat_template_kwargs` automatically. You only need to choose the model and optionally set `reasoning_effort`:
-
-```python
-completion = client.chat.completions.create(
-    model="deepseek41f-thinking-preserve",
-    messages=messages,
-    reasoning_effort="xhigh",  # client-controlled for base models
-    stream=True,
-    stream_options={"include_usage": True},
-)
-```
-
-### Pre-configured model (reasoning_effort is enforced by the proxy)
-
-For clients that expose a limited or mismatched set of `reasoning_effort` levels, use a pre-configured model. The proxy sets the correct effort automatically — any value sent by the client is ignored:
+For clients that expose a limited or mismatched set of `reasoning_effort` levels, use a fixed model. The proxy sets the effort automatically — any value the client sends is ignored and removed:
 
 ```python
 completion = client.chat.completions.create(
-    model="deepseek41f-thinking-medium",  # reasoning_effort="medium" is automatic
+    model="deepseek41f-thinking-medium",   # reasoning_effort = 50 is automatic
     messages=messages,
     stream=True,
     stream_options={"include_usage": True},
 )
 ```
 
-## Responses API
+### Responses API
 
-The `/v1/responses` endpoint returns HTTP 501 Not Implemented by design. vLLM's Responses API endpoint does not support `chat_template_kwargs`, which is required to control Qwen's thinking mode (`enable_thinking`) and `preserve_thinking`. In Qwen 3.8, `preserve_thinking` defaults to `true`, so without `chat_template_kwargs` the backend would remain in preserve-thinking mode regardless of the virtual model selected. The proxy cannot apply the predefined profiles that adjust sampling parameters and thinking behavior. Use the Chat Completions API (`/v1/chat/completions`) instead.
-
-### vLLM Backend Requirements
-
-For full functionality with thinking mode and tool calls using the Chat Completions API, the vLLM backend should be started with the following flags:
-
-```bash
---reasoning-parser=qwen3                                  # Required for thinking/reasoning mode
---enable-auto-tool-choice --tool-call-parser=qwen3_coder  # Required for tool/function calls
+```python
+response = client.responses.create(
+    model="deepseek41f",
+    input="Explain what a prefix cache is in one sentence.",
+    reasoning={"effort": "low"},   # sent to the backend as reasoning.effort = "27"
+)
 ```
 
-## Tokenize API
+The proxy writes `reasoning.effort` as a JSON string (the ladder number, or the off value); other members of the `reasoning` object are preserved. See the vLLM limitation above before relying on this endpoint with a backend whose schema only accepts the seven names.
 
-The proxy provides a `/tokenize` endpoint that forwards tokenization requests to vLLM's `/tokenize`. The proxy replaces virtual model names with the backend served model name, injects `chat_template_kwargs` according to the virtual model profile (so that the chat template produces the same text as it would for chat completions), then forwards the request. Two modes:
+### Reading the reasoning text
 
-- **`{"prompt": "..."}`** — raw text tokenization, forwarded as-is. No chat template is applied.
-- **`{"messages": [...], "tools": [...]}`** — vLLM applies the model's chat template (`apply_chat_template`) then tokenizes the result. Messages and tools must be in Chat Completions API format (same as transformers `apply_chat_template`): a list of dictionaries with `role` and `content` keys.
+Every non-empty reasoning the backend reports comes back in both `reasoning_content` and `reasoning` (and in both members of every streamed delta), so a client reads whichever field it knows. When the backend reports no reasoning, neither member is present.
+
+## Token Counting
+
+`/tokenize` on a vLLM backend applies the model's chat template and tokenizes the result, so a messages-form request must render the same prompt the chat endpoint would. The proxy therefore applies the same transforms to a `/tokenize` messages-form request that it applies to a chat request:
+
+| Request shape | What the proxy changes |
+|---|---|
+| `{"model": "<virtual>", "messages": [...]}` | model name, effort members (as `chat_template_kwargs.reasoning_effort`), reasoning mirror |
+| `{"model": "<virtual>", "prompt": "..."}` | model name only |
+| `{"model": "<virtual>", "content": "..."}` | model name only |
+| no `model`, or `"model": ""` | `model` is set to the served model; nothing else |
+
+Messages and tools must be in Chat Completions API format (a list of dictionaries with `role` and `content` keys). Two behaviours of that endpoint are compensated rather than fixed: vLLM's `/tokenize` ignores the top-level `reasoning_effort` (the proxy sends `chat_template_kwargs.reasoning_effort` instead) and ignores `message.reasoning_content` (the proxy mirrors it into `message.reasoning`, the field the template renders as thinking history). Neither is guaranteed for arbitrary messages, templates or backend versions — see the limitations above. On a backend whose `/tokenize` only takes a raw string (Basalt), a messages-form request gets the backend's HTTP 400, relayed as it is.
 
 ## Health Check
 
@@ -332,14 +275,14 @@ Example systemd unit file:
 
 ```ini
 [Unit]
-Description=DeepSeek 4.1 Flash Reverse Proxy
+Description=DeepSeek v4.1 Flash Reverse Proxy
 After=network.target
 
 [Service]
 Type=notify
 User=deepseek-41f-rp
 Group=deepseek-41f-rp
-ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "Qwen/Qwen3.8-27B" -virtual-model-prefix "deepseek41f-27B" -enable-extended-models
+ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "deepseek-ai/DeepSeek-V4.1-Flash" -virtual-model-prefix "deepseek41f" -enable-extended-models
 Restart=on-failure
 Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
 
@@ -364,17 +307,19 @@ The server supports graceful shutdown with a 3-minute timeout to allow in-flight
 go vet ./... && go test -race ./...
 ```
 
-The suite covers the proxy behaviour (mode resolution, sampling policy, kwarg parity) without a backend. Count-level equality needs a live vLLM and is gated on an environment variable:
+The unit suite is hermetic: the backend is an `httptest` server (or an HTTP transport) inside the test process, so it needs no network, no credentials and no backend. It covers configuration loading and validation, the virtual model registry, the model swap, the effort mapping and rejection rules, the effort member stripping, the sampling policy, the reasoning mirror, the response and stream rewrites, the `/tokenize` and `/v1/models` transforms, the backend error relay, the body limit and the failure statuses.
+
+Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend and is gated on an environment variable:
 
 ```bash
 set -a; . ./.backend.env; set +a   # VLLM_BASE_URL, VLLM_API_KEY (gitignored)
 DEEPSEEK41F_RP_TEST_TARGET_URL="$VLLM_BASE_URL" go test -run Integration -v .
 # optional overrides:
-# DEEPSEEK41F_RP_TEST_SERVED_MODEL=Qwen/Qwen3.8-27B
+# DEEPSEEK41F_RP_TEST_SERVED_MODEL=deepseek-ai/DeepSeek-V4.1-Flash
 # DEEPSEEK41F_RP_TEST_API_KEY=...   (falls back to VLLM_API_KEY)
 ```
 
-These integration tests generate with `max_tokens: 1` and assert relative equality between `/tokenize` and `usage.prompt_tokens`, never absolute numbers, so they stay portable across tokenizers and model revisions. They cover thinking history with both `preserve_thinking` values and the `low`/`medium` effort directives — the cases where a divergence is invisible at the kwargs level.
+These integration tests generate with `max_tokens: 1` and assert relative equality between `/tokenize` and `usage.prompt_tokens`, never absolute numbers, so they stay portable across tokenizers and model revisions.
 
 ## License
 

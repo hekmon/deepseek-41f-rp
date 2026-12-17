@@ -12,8 +12,10 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
-// models fetches backend models and enriches with virtual model names
-func models(httpCli *http.Client, target *url.URL, servedModel string, virtualModels []string) http.HandlerFunc {
+// models handles GET /v1/models: it fetches the backend model list and exposes one entry
+// per virtual model, each cloned from the served model's entry.
+func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	virtualModels []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logger := logger.With(httplog.GetReqIDSLogAttr(ctx))
@@ -40,72 +42,57 @@ func models(httpCli *http.Client, target *url.URL, servedModel string, virtualMo
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			logger.Error("failed to read models response", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusBadGateway)
+			return
+		}
+
+		// Backend errors are relayed as they are
+		if !isSuccess(resp.StatusCode) {
+			relayBody(w, resp, body, logger)
 			return
 		}
 
 		// Parse JSON response
-		var modelsResp map[string]any
-		if err := json.Unmarshal(body, &modelsResp); err != nil {
-			logger.Error("failed to parse models response", slog.Any("error", err))
+		modelsResp, err := parseJSONObject(body)
+		if err != nil {
+			logger.Error("backend models response is not a JSON object", slog.Any("error", err))
 			httpError(ctx, w, http.StatusInternalServerError)
 			return
 		}
 
 		// Get original data array
-		data, ok := modelsResp["data"].([]any)
-		if !ok || len(data) == 0 {
-			logger.Warn("no models in backend response, passing through")
-			copyHeaders(w, resp)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(resp.StatusCode)
-			if _, err := w.Write(body); err != nil {
-				logger.Error("failed to write response", slog.Any("error", err))
-			}
+		data, isArray := modelsResp["data"].([]any)
+		if !isArray || len(data) == 0 {
+			logger.Warn("no models in backend response, relaying it as it is")
+			relayBody(w, resp, body, logger)
 			return
 		}
 
-		// Find servedModel in backend data array (vLLM can serve multiple models)
-		var baseModelMap map[string]any
-		found := false
-		for _, model := range data {
-			modelMap, ok := model.(map[string]any)
-			if !ok {
-				continue
-			}
-			modelID, ok := modelMap["id"].(string)
-			if !ok {
-				continue
-			}
-			if modelID == servedModel {
-				baseModelMap = modelMap
-				found = true
-				break
-			}
-		}
+		// Find the served model in the backend data array (the backend can serve several)
+		servedModel, found := findServedModel(data, cfg.ServedModelName)
 		if !found {
 			logger.Error("backend is not serving expected model",
-				slog.String("expected", servedModel),
-				slog.Any("available_models", data),
+				slog.String("expected", cfg.ServedModelName),
 			)
 			httpError(ctx, w, http.StatusBadGateway)
 			return
 		}
-		logger.Debug("backend model found and validated", slog.String("model", servedModel))
+		logger.Debug("backend model found and validated", slog.String("model", cfg.ServedModelName))
 
-		var enrichedData []any
-
-		// Create virtual models
-		for _, vmName := range virtualModels {
-			// Clone the base model
-			vmMap := make(map[string]any)
-			maps.Copy(vmMap, baseModelMap)
-			// Override the id with virtual model name
-			vmMap["id"] = vmName
-			enrichedData = append(enrichedData, vmMap)
+		// Create one entry per virtual model, cloned from the served model's entry
+		enrichedData := make([]any, 0, len(virtualModels))
+		for _, virtualModel := range virtualModels {
+			entry := maps.Clone(servedModel)
+			entry["id"] = virtualModel
+			adaptModelReasoning(entry, profiles[virtualModel])
+			enrichedData = append(enrichedData, entry)
 		}
-
 		modelsResp["data"] = enrichedData
+		// A backend that also lists its models under "models" keeps a copy of the
+		// adapted list
+		if _, hasModels := modelsResp["models"]; hasModels {
+			modelsResp["models"] = enrichedData
+		}
 
 		// Marshal enriched response
 		enrichedBody, err := json.Marshal(modelsResp)
@@ -116,13 +103,67 @@ func models(httpCli *http.Client, target *url.URL, servedModel string, virtualMo
 		}
 
 		// Write response
-		copyHeaders(w, resp)
-		w.Header().Del("Content-Length")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		if _, err = w.Write(enrichedBody); err != nil {
-			logger.Error("failed to write response", slog.Any("error", err))
-		}
+		relayBody(w, resp, enrichedBody, logger)
 		logger.Info("enriched /v1/models response with virtual models", slog.Int("count", len(virtualModels)))
 	}
+}
+
+// findServedModel returns the backend entry whose id is the served model name.
+func findServedModel(entries []any, servedModel string) (map[string]any, bool) {
+	for _, rawEntry := range entries {
+		entry, isObject := rawEntry.(map[string]any)
+		if !isObject {
+			continue
+		}
+		id, isString := entry["id"].(string)
+		if !isString {
+			continue
+		}
+		if id == servedModel {
+			return entry, true
+		}
+	}
+	return nil, false
+}
+
+// adaptModelReasoning rewrites the reasoning object of a virtual model entry:
+//   - the base model advertises the whole ladder and defaults to the midpoint;
+//   - the instruct model advertises no reasoning at all;
+//   - a fixed thinking model advertises its own level only.
+//
+// The backend entry decides what exists: without a reasoning object no entry gains one,
+// and a reasoning member that is not an object is copied unchanged.
+func adaptModelReasoning(entry map[string]any, profile ModelProfile) {
+	rawReasoning, present := entry["reasoning"]
+	if !present {
+		return
+	}
+	reasoning, isObject := rawReasoning.(map[string]any)
+	if !isObject {
+		return
+	}
+	if profile.Off {
+		delete(entry, "reasoning")
+		return
+	}
+	adapted := maps.Clone(reasoning)
+	if profile.EffortLevel != "" {
+		adapted["supported_efforts"] = []any{profile.EffortLevel}
+		adapted["default_effort"] = profile.EffortLevel
+	} else {
+		adapted["supported_efforts"] = baseSupportedEfforts()
+		adapted["default_effort"] = defaultEffortLabel
+	}
+	entry["reasoning"] = adapted
+}
+
+// baseSupportedEfforts lists the efforts the base virtual model accepts: reasoning off,
+// then every ladder level.
+func baseSupportedEfforts() []any {
+	efforts := make([]any, 0, len(effortLadder)+1)
+	efforts = append(efforts, offAliasNone)
+	for _, level := range effortLadder {
+		efforts = append(efforts, level.Label)
+	}
+	return efforts
 }

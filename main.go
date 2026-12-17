@@ -29,18 +29,48 @@ var (
 	modifiedRequests atomic.Int64
 )
 
+// newServeMux builds the routing table of the proxy.
+func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	httplogger *httplog.Logger) *http.ServeMux {
+	mux := http.NewServeMux()
+	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	// Explicit handlers for POST paths that need transformation
+	mux.HandleFunc("POST /tokenize", httplogger.LogFunc(
+		tokenize(httpCli, target, cfg, profiles),
+	))
+	mux.HandleFunc("POST /v1/responses", httplogger.LogFunc(
+		responses(httpCli, target, cfg, profiles),
+	))
+	mux.HandleFunc("POST /v1/chat/completions", httplogger.LogFunc(
+		transform(httpCli, target, cfg, profiles),
+	))
+	mux.HandleFunc("POST /v1/completions", httplogger.LogFunc(
+		legacyCompletions(httpCli, target, cfg, profiles),
+	))
+	// Models endpoint handler (enriches backend models with virtual model names)
+	mux.HandleFunc("GET /v1/models", httplogger.LogFunc(
+		models(httpCli, target, cfg, profiles, virtualModels),
+	))
+	// Health check endpoint (not logged)
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"status":"healthy"}`))
+	})
+	// Catch-all for all other paths (passthrough)
+	mux.HandleFunc("/", httplogger.LogFunc(passthrough(httpCli, target)))
+	return mux
+}
+
 func main() {
 	cfg, err := LoadConfig()
 	if err != nil {
 		log.Fatalf("load config: %s\n", err)
 	}
 
-	// Build virtual model profiles
-	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels, cfg.NoInstruct, cfg.EnableAutoModel)
-	virtualModels := make([]string, 0, len(profiles))
-	for name := range profiles {
-		virtualModels = append(virtualModels, name)
-	}
+	// Build the virtual model registry
+	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
@@ -67,39 +97,13 @@ func main() {
 	})
 	// Create pooled HTTP client for forwarding requests
 	httpClient := cleanhttp.DefaultPooledClient()
-	// Explicit handlers for POST paths that need transformation
-	http.HandleFunc("POST /tokenize", httplogger.LogFunc(
-		tokenize(httpClient, backendURL, cfg, profiles),
-	))
-	http.HandleFunc("POST /v1/responses", httplogger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w,
-			"responses endpoint on vLLM does not support kwargs to activate Qwen profiles",
-			http.StatusNotImplemented,
-		)
-	}))
-	http.HandleFunc("POST /v1/chat/completions", httplogger.LogFunc(
-		transform(httpClient, backendURL, cfg, profiles),
-	))
-	http.HandleFunc("POST /v1/completions", httplogger.LogFunc(
-		legacyCompletions(httpClient, backendURL, cfg.ServedModelName, profiles),
-	))
-	// Models endpoint handler (enriches backend models with virtual model names)
-	http.HandleFunc("GET /v1/models", httplogger.LogFunc(
-		models(httpClient, backendURL, cfg.ServedModelName, virtualModels),
-	))
-	// Health check endpoints (not logged)
-	http.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"healthy"}`))
-	})
-	// Catch-all for all other paths (passthrough)
-	http.HandleFunc("/", httplogger.LogFunc(passthrough(httpClient, backendURL)))
-
-	// Prepare HTTP server and clean stop
+	server := &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
+		Handler: newServeMux(httpClient, backendURL, cfg, profiles, httplogger),
+	}
+	// Prepare clean stop
 	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
 	// Client disconnect cancels the request context, which propagates to the upstream.
-	server := &http.Server{Addr: fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port)}
 	signalStopCtx, signalStopCtxCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer signalStopCtxCancel()
 	go cleanStop(signalStopCtx, server)
@@ -119,13 +123,11 @@ func main() {
 		slog.String("listen", cfg.Listen),
 		slog.Int("port", cfg.Port),
 		slog.String("target", backendURL.String()),
+		slog.String("served_model", cfg.ServedModelName),
 		slog.String("virtual_model_prefix", cfg.VirtualModelPrefix),
 		slog.Bool("extended_models", cfg.EnableExtendedModels),
-		slog.Bool("auto_model", cfg.EnableAutoModel),
-		slog.Bool("auto_preserve_thinking", cfg.AutoPreserveThinking),
-		slog.String("sampling_params", cfg.SamplingParams),
-		slog.String("auto_sampling_params", cfg.AutoSamplingParams),
-		slog.Bool("no_instruct", cfg.NoInstruct),
+		slog.Bool("enforce_sampling_params", cfg.EnforceSamplingParams),
+		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {

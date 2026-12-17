@@ -1,0 +1,445 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+// failingTransport fails every request with a fixed error.
+type failingTransport struct {
+	err error
+}
+
+func (t failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, t.err
+}
+
+// readErrorTransport answers every request with a 200 whose body cannot be read.
+type readErrorTransport struct{}
+
+func (readErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       readErrorBody{},
+		Request:    req,
+	}, nil
+}
+
+// readErrorBody fails on its first read.
+type readErrorBody struct{}
+
+func (readErrorBody) Read([]byte) (int, error) { return 0, errors.New("body read failed") }
+func (readErrorBody) Close() error             { return nil }
+
+// newClientProxy builds a proxy over a chosen backend client and target, so a test can
+// make the backend unreachable or unreadable without a server.
+func newClientProxy(t *testing.T, cfg Config, client *http.Client, rawTarget string) *testProxy {
+	t.Helper()
+	target, err := url.Parse(rawTarget)
+	if err != nil {
+		t.Fatalf("parse the fake backend URL: %v", err)
+	}
+	return &testProxy{
+		cfg:      cfg,
+		profiles: buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels),
+		httpCli:  client,
+		target:   target,
+	}
+}
+
+// jsonRoute is one of the four JSON POST routes.
+type jsonRoute struct {
+	name    string
+	path    string
+	handler func(*testProxy) http.Handler
+	body    string
+}
+
+func jsonRoutes() []jsonRoute {
+	return []jsonRoute{
+		{
+			name:    "chat completions",
+			path:    "/v1/chat/completions",
+			handler: func(p *testProxy) http.Handler { return p.chat() },
+			body:    `{"model":"` + testPrefix + `","messages":[]}`,
+		},
+		{
+			name:    "responses",
+			path:    "/v1/responses",
+			handler: func(p *testProxy) http.Handler { return p.responses() },
+			body:    `{"model":"` + testPrefix + `","input":"hello"}`,
+		},
+		{
+			name:    "completions",
+			path:    "/v1/completions",
+			handler: func(p *testProxy) http.Handler { return p.completions() },
+			body:    `{"model":"` + testPrefix + `","prompt":"hello"}`,
+		},
+		{
+			name:    "tokenize",
+			path:    "/tokenize",
+			handler: func(p *testProxy) http.Handler { return p.tokenize() },
+			body:    `{"model":"` + testPrefix + `","messages":[]}`,
+		},
+	}
+}
+
+// TestBackendErrorPassthrough covers the relay of backend errors on all five routes: the
+// same status, the same headers with hop-by-hop headers removed, and the same body bytes.
+func TestBackendErrorPassthrough(t *testing.T) {
+	const errorBody = `{"error":{"message":"backend says no","type":"invalid_request_error","code":null}}`
+	headers := map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}
+
+	routes := []struct {
+		name    string
+		method  string
+		path    string
+		handler func(*testProxy) http.Handler
+		body    string
+		status  int
+	}{
+		{name: "chat completions", method: http.MethodPost, path: "/v1/chat/completions",
+			handler: func(p *testProxy) http.Handler { return p.chat() },
+			body:    `{"model":"` + testPrefix + `","messages":[]}`, status: http.StatusBadRequest},
+		{name: "responses", method: http.MethodPost, path: "/v1/responses",
+			handler: func(p *testProxy) http.Handler { return p.responses() },
+			body:    `{"model":"` + testPrefix + `","input":"hello"}`, status: http.StatusUnprocessableEntity},
+		{name: "completions", method: http.MethodPost, path: "/v1/completions",
+			handler: func(p *testProxy) http.Handler { return p.completions() },
+			body:    `{"model":"` + testPrefix + `","prompt":"hello"}`, status: http.StatusTooManyRequests},
+		{name: "tokenize", method: http.MethodPost, path: "/tokenize",
+			handler: func(p *testProxy) http.Handler { return p.tokenize() },
+			body:    `{"model":"` + testPrefix + `","messages":[]}`, status: http.StatusInternalServerError},
+		{name: "models", method: http.MethodGet, path: "/v1/models",
+			handler: func(p *testProxy) http.Handler { return p.models() },
+			body:    "", status: http.StatusServiceUnavailable},
+	}
+
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			backend := newTestBackend(t, jsonResponder(route.status, errorBody, headers))
+			proxy := newTestProxy(t, testConfig(), backend)
+			var requestBody io.Reader
+			if route.body != "" {
+				requestBody = strings.NewReader(route.body)
+			}
+			rec := proxy.send(t, route.handler(proxy), route.method, route.path, requestBody, nil)
+			if rec.Code != route.status {
+				t.Errorf("status: want %d, got %d (body %s)", route.status, rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); got != errorBody {
+				t.Errorf("body: want the backend body unchanged %q, got %q", errorBody, got)
+			}
+			if got := rec.Header().Get("X-Test"); got != "kept" {
+				t.Errorf("X-Test: want kept, got %q", got)
+			}
+			if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+				t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type: want the backend value, got %q", got)
+			}
+			// A streaming error response is relayed as it is too.
+			proxy.assertBackendRequestCount(t, 1)
+		})
+	}
+
+	t.Run("streaming request", func(t *testing.T) {
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusBadRequest, errorBody, headers))
+				proxy := newTestProxy(t, testConfig(), backend)
+				request := strings.Replace(route.body, `"model":"`+testPrefix+`"`,
+					`"model":"`+testPrefix+`","stream":true`, 1)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, request)
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != errorBody {
+					t.Errorf("body: want the backend body unchanged %q, got %q", errorBody, got)
+				}
+				if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+					t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+				}
+			})
+		}
+	})
+}
+
+// TestHealthAndPassthrough covers the health endpoint and the catch-all handler: a request
+// the router does not match reaches the backend unchanged, and its response comes back
+// unchanged.
+func TestHealthAndPassthrough(t *testing.T) {
+	t.Run("health", func(t *testing.T) {
+		proxy := newTestProxy(t, testConfig(), newTestBackend(t, jsonResponder(http.StatusOK, `{}`, nil)))
+		rec := proxy.send(t, proxy.mux(), http.MethodGet, "/health", nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d", rec.Code)
+		}
+		if got := rec.Body.String(); got != `{"status":"healthy"}` {
+			t.Errorf("body: want %q, got %q", `{"status":"healthy"}`, got)
+		}
+	})
+
+	t.Run("catch-all request", func(t *testing.T) {
+		const responseBody = "created by the backend"
+		backend := newTestBackend(t, func(w http.ResponseWriter) {
+			w.Header().Set("X-Resp", "yes")
+			w.Header().Set("Proxy-Authenticate", "Basic")
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, responseBody)
+		})
+		proxy := newTestProxy(t, testConfig(), backend)
+		headers := http.Header{
+			"X-Test":              []string{"v"},
+			"Authorization":       []string{"Bearer secret"},
+			"Proxy-Authorization": []string{"Basic secret"},
+		}
+		rec := proxy.send(t, proxy.mux(), http.MethodPut, "/custom/path?x=1&y=two",
+			strings.NewReader("raw payload"), headers)
+		if rec.Code != http.StatusCreated {
+			t.Errorf("status: want 201, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Body.String(); got != responseBody {
+			t.Errorf("body: want %q, got %q", responseBody, got)
+		}
+		if got := rec.Header().Get("X-Resp"); got != "yes" {
+			t.Errorf("X-Resp: want yes, got %q", got)
+		}
+		if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+			t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+		}
+
+		received := backend.last(t)
+		if received.Method != http.MethodPut {
+			t.Errorf("method: want PUT, got %s", received.Method)
+		}
+		if received.Path != "/custom/path" {
+			t.Errorf("path: want /custom/path, got %s", received.Path)
+		}
+		if received.Query != "x=1&y=two" {
+			t.Errorf("query: want x=1&y=two, got %s", received.Query)
+		}
+		if got := string(received.Body); got != "raw payload" {
+			t.Errorf("body: want raw payload, got %q", got)
+		}
+		if got := received.Header.Get("X-Test"); got != "v" {
+			t.Errorf("X-Test: want v, got %q", got)
+		}
+		if got := received.Header.Get("Authorization"); got != "Bearer secret" {
+			t.Errorf("Authorization: want the client header, got %q", got)
+		}
+		if got := received.Header.Get("Proxy-Authorization"); got != "" {
+			t.Errorf("Proxy-Authorization: want the hop-by-hop header removed, got %q", got)
+		}
+	})
+
+	t.Run("unmatched API path", func(t *testing.T) {
+		backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.mux(), http.MethodPost, "/v1/embeddings?beta=true",
+			strings.NewReader(`{"model":"`+testServedModel+`","input":"hello"}`), nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		received := backend.last(t)
+		if received.Method != http.MethodPost || received.Path != "/v1/embeddings" || received.Query != "beta=true" {
+			t.Errorf("request: want POST /v1/embeddings?beta=true, got %s %s?%s",
+				received.Method, received.Path, received.Query)
+		}
+		if got := string(received.Body); got != `{"model":"`+testServedModel+`","input":"hello"}` {
+			t.Errorf("body: want it unchanged, got %q", got)
+		}
+	})
+}
+
+// repeatingReader yields size bytes of a filler byte without holding them in memory.
+type repeatingReader struct {
+	remaining int64
+	fill      byte
+}
+
+func (r *repeatingReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := range p[:n] {
+		p[i] = r.fill
+	}
+	r.remaining -= n
+	return int(n), nil
+}
+
+// oversizedReader yields more than the maximum request body size.
+func oversizedReader() io.Reader {
+	return &repeatingReader{remaining: maxRequestBodySize + 1, fill: 'a'}
+}
+
+// TestRequestBodyLimit covers the request body limit: a body larger than 100 MiB is
+// refused on the four JSON POST routes and forwarded on /v1/models and the catch-all.
+func TestRequestBodyLimit(t *testing.T) {
+	for _, route := range jsonRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+			rec := proxy.send(t, route.handler(proxy), http.MethodPost, route.path, oversizedReader(), nil)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Errorf("status: want 413, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			proxy.assertNoBackendRequest(t)
+		})
+	}
+
+	t.Run("models", func(t *testing.T) {
+		backend := newDiscardBackend(t)
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", oversizedReader(), nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := backend.last(t).BodyLength; int64(got) != maxRequestBodySize+1 {
+			t.Errorf("backend received %d body bytes, want %d", got, maxRequestBodySize+1)
+		}
+	})
+
+	t.Run("catch-all", func(t *testing.T) {
+		backend := newDiscardBackend(t)
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.mux(), http.MethodPost, "/upload", oversizedReader(), nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := backend.last(t).BodyLength; int64(got) != maxRequestBodySize+1 {
+			t.Errorf("backend received %d body bytes, want %d", got, maxRequestBodySize+1)
+		}
+	})
+}
+
+// refusedTarget returns a URL on which no server listens, so any connection attempt is
+// refused.
+func refusedTarget(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on a loopback port: %v", err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close the listener: %v", err)
+	}
+	return "http://" + address
+}
+
+// TestBackendTransportFailure covers the proxy's own answers when the backend cannot be
+// reached or its response cannot be read.
+func TestBackendTransportFailure(t *testing.T) {
+	t.Run("connection refused answers 502", func(t *testing.T) {
+		target := refusedTarget(t)
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newClientProxy(t, testConfig(), &http.Client{}, target)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+				if rec.Code != http.StatusBadGateway {
+					t.Errorf("status: want 502, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("other transport error answers 500", func(t *testing.T) {
+		client := &http.Client{Transport: failingTransport{err: errors.New("transport broke")}}
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+				if rec.Code != http.StatusInternalServerError {
+					t.Errorf("status: want 500, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("models fetch error answers 502", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			client *http.Client
+		}{
+			{name: "transport error", client: &http.Client{Transport: failingTransport{err: errors.New("transport broke")}}},
+			{name: "response read error", client: &http.Client{Transport: readErrorTransport{}}},
+		}
+		for _, tt := range cases {
+			t.Run(tt.name, func(t *testing.T) {
+				proxy := newClientProxy(t, testConfig(), tt.client, "http://backend.test")
+				rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil)
+				if rec.Code != http.StatusBadGateway {
+					t.Errorf("status: want 502, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("unreadable success body answers 500", func(t *testing.T) {
+		client := &http.Client{Transport: readErrorTransport{}}
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+				if rec.Code != http.StatusInternalServerError {
+					t.Errorf("status: want 500, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+}
+
+// TestNonObjectSuccessBody covers the relay of a non-streaming success response that is not
+// a JSON object: the status, the headers with hop-by-hop headers removed, and the body
+// bytes come back unchanged on the three completion routes.
+func TestNonObjectSuccessBody(t *testing.T) {
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{name: "JSON array", body: `[{"id":"a"}]`},
+		{name: "JSON string", body: `"just a string"`},
+		{name: "JSON null", body: `null`},
+		{name: "JSON number", body: `42`},
+		{name: "not JSON", body: `not json at all`},
+		{name: "empty body", body: ``},
+	}
+
+	for _, route := range jsonRoutes() {
+		if route.name == "tokenize" {
+			continue
+		}
+		for _, tt := range bodies {
+			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusOK, tt.body,
+					map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+				if rec.Code != http.StatusOK {
+					t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != tt.body {
+					t.Errorf("body: want the backend body unchanged %q, got %q", tt.body, got)
+				}
+				if got := rec.Header().Get("X-Test"); got != "kept" {
+					t.Errorf("X-Test: want kept, got %q", got)
+				}
+				if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+					t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+				}
+			})
+		}
+	}
+}

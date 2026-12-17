@@ -14,7 +14,7 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
-// These tests need a live vLLM backend and are skipped unless one is configured:
+// These tests need a live backend and are skipped unless one is configured:
 //
 //	DEEPSEEK41F_RP_TEST_TARGET_URL=http://127.0.0.1:8000 go test -run Integration -v .
 //
@@ -151,10 +151,9 @@ func integrationTokenizeCount(t *testing.T, handler http.HandlerFunc, request ma
 	return tokenizeResp.Count
 }
 
-func integrationConfig(servedModel string, autoPreserveThinking bool) Config {
-	cfg := autoTestConfig("fill")
+func integrationConfig(servedModel string) Config {
+	cfg := testConfig()
 	cfg.ServedModelName = servedModel
-	cfg.AutoPreserveThinking = autoPreserveThinking
 	return cfg
 }
 
@@ -174,10 +173,9 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                 string
-		autoPreserveThinking bool
-		messages             []any
-		effort               string
+		name     string
+		messages []any
+		effort   string
 	}{
 		{
 			name:     "one turn, effort none",
@@ -185,27 +183,21 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 			effort:   "none",
 		},
 		{
-			name:     "one turn, thinking",
+			name:     "one turn, default effort",
 			messages: oneTurn,
 		},
 		{
-			name:     "one turn, effort low renders the effort directive",
+			name:     "one turn, effort low",
 			messages: oneTurn,
 			effort:   "low",
 		},
 		{
-			name:     "one turn, effort medium renders the effort directive",
+			name:     "one turn, effort medium",
 			messages: oneTurn,
 			effort:   "medium",
 		},
 		{
-			name:                 "thinking history, preserve thinking",
-			autoPreserveThinking: true,
-			messages:             thinkingHistory,
-			effort:               "low",
-		},
-		{
-			name:     "thinking history, preserve disabled",
+			name:     "thinking history, effort low",
 			messages: thinkingHistory,
 			effort:   "low",
 		},
@@ -213,11 +205,11 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := integrationConfig(servedModel, tt.autoPreserveThinking)
-			profiles := buildModelProfiles(cfg.VirtualModelPrefix, false, false, true)
+			cfg := integrationConfig(servedModel)
+			profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 
 			request := map[string]any{
-				"model":    cfg.VirtualModelPrefix + "-auto",
+				"model":    cfg.VirtualModelPrefix,
 				"messages": tt.messages,
 				// Keep generation cost near zero; only prompt_tokens is asserted.
 				"max_tokens": 1,
@@ -235,53 +227,15 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 	}
 }
 
-// TestIntegrationTokenizePreserveIsLowerThanPreserveThinking documents case 4: with
-// preserve_thinking disabled the preserved-history prompt is strictly smaller.
-func TestIntegrationTokenizePreserveIsLowerThanPreserveThinking(t *testing.T) {
-	target, servedModel, client := integrationTarget(t)
-
-	request := map[string]any{
-		"model": servedModel,
-		"messages": []any{
-			map[string]any{"role": "user", "content": "Explain what a prefix cache is in one sentence."},
-			map[string]any{
-				"role":              "assistant",
-				"content":           "It reuses previously computed KV entries for a shared prompt prefix.",
-				"reasoning_content": "The user wants one sentence. Focus on KV reuse across requests.",
-			},
-			map[string]any{"role": "user", "content": "And what breaks it?"},
-		},
-		"max_tokens": 1,
-	}
-
-	preserveCfg := integrationConfig(servedModel, true)
-	noPreserveCfg := integrationConfig(servedModel, false)
-	profiles := buildModelProfiles(preserveCfg.VirtualModelPrefix, false, false, true)
-
-	autoRequest := map[string]any{
-		"model":            preserveCfg.VirtualModelPrefix + "-auto",
-		"messages":         request["messages"],
-		"max_tokens":       1,
-		"reasoning_effort": "low",
-	}
-	preserveTokens := integrationChatPromptTokens(t, transform(client, target, preserveCfg, profiles), autoRequest)
-	noPreserveTokens := integrationChatPromptTokens(t, transform(client, target, noPreserveCfg, profiles), autoRequest)
-
-	if preserveTokens <= noPreserveTokens {
-		t.Errorf("preserve_thinking=true should render more tokens: preserve=%d, no-preserve=%d",
-			preserveTokens, noPreserveTokens)
-	}
-}
-
-// TestIntegrationTokenizePromptModeIsForwardedAsIs covers case 5: raw prompt tokenization
-// is forwarded untouched, so the proxy count equals the backend's own count.
+// TestIntegrationTokenizePromptModeIsForwardedAsIs covers raw prompt tokenization: it is
+// forwarded untouched, so the proxy count equals the backend's own count.
 func TestIntegrationTokenizePromptModeIsForwardedAsIs(t *testing.T) {
 	target, servedModel, client := integrationTarget(t)
-	cfg := integrationConfig(servedModel, true)
-	profiles := buildModelProfiles(cfg.VirtualModelPrefix, false, false, true)
+	cfg := integrationConfig(servedModel)
+	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 
 	request := map[string]any{
-		"model":  cfg.VirtualModelPrefix + "-auto",
+		"model":  cfg.VirtualModelPrefix,
 		"prompt": "raw prompt tokenization must not apply the chat template",
 	}
 	proxyCount := integrationTokenizeCount(t, tokenize(client, target, cfg, profiles), request)
