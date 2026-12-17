@@ -219,6 +219,27 @@ func TestBackendErrorPassthrough(t *testing.T) {
 	})
 }
 
+// targetBasePathsNeedingCleaning are `-target` base paths whose join with a forwarded path
+// has cleaning to do: an unescaped `.` or `..` segment or a repeated slash is cleaned away,
+// a trailing slash is dropped, and the join uses a single slash. The target path reaches the
+// backend in its escaped form, so an escaped dot segment is neither decoded nor cleaned.
+// cleaned is the target path as it reaches the backend, without the forwarded path.
+func targetBasePathsNeedingCleaning() []struct {
+	raw     string
+	cleaned string
+} {
+	return []struct {
+		raw     string
+		cleaned string
+	}{
+		{raw: "/a/../b", cleaned: "/b"},
+		{raw: "/a/./b", cleaned: "/a/b"},
+		{raw: "/a//b", cleaned: "/a/b"},
+		{raw: "/a/./b/", cleaned: "/a/b"},
+		{raw: "/a/%2E%2E/b", cleaned: "/a/%2E%2E/b"},
+	}
+}
+
 // TestHealthAndPassthrough covers the health endpoint and the catch-all handler: a request
 // the router does not match reaches the backend unchanged, and its response comes back
 // unchanged.
@@ -417,6 +438,51 @@ func TestHealthAndPassthrough(t *testing.T) {
 					}
 					if strings.Contains(received.EscapedPath, "//") {
 						t.Errorf("path: want a single slash where the target path joins the client path, got %q",
+							received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					if received.Query != wantQuery {
+						t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+					}
+				})
+			}
+		}
+	})
+
+	// The join cleans the target base path: an unescaped `.` or `..` segment or a repeated
+	// slash in it is cleaned away and its trailing slash dropped, while its escaped form is
+	// kept, so an escaped dot segment reaches the backend as written and is not decoded.
+	t.Run("catch-all request under a target base path that needs cleaning", func(t *testing.T) {
+		for _, base := range targetBasePathsNeedingCleaning() {
+			for _, sent := range []string{"/custom/a%2Fb", "/custom/a%2Fb/?x=1", "/custom/path/"} {
+				t.Run(base.raw+"/"+sent, func(t *testing.T) {
+					backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + base.raw)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+					if rec.Code != http.StatusOK {
+						t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					clientPath, wantQuery, _ := strings.Cut(sent, "?")
+					want := base.cleaned + clientPath
+					if received.EscapedPath != want {
+						t.Errorf("path: want %q, got %q", want, received.EscapedPath)
+					}
+					if strings.Contains(received.EscapedPath, "//") {
+						t.Errorf("path: want a single slash where the target path joins the client path, got %q",
+							received.EscapedPath)
+					}
+					if strings.Contains(base.raw, "%2E") && !strings.Contains(received.EscapedPath, "%2E%2E") {
+						t.Errorf("path: want the escaped dot segment of the target path kept as written, got %q",
 							received.EscapedPath)
 					}
 					if wantDecoded, err := url.PathUnescape(want); err != nil {
@@ -656,6 +722,53 @@ func TestFixedRoutePaths(t *testing.T) {
 					} else if received.Path != wantDecoded {
 						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
 					}
+				})
+			}
+		}
+	})
+
+	// The join cleans the target base path: an unescaped `.` or `..` segment or a repeated
+	// slash in it is cleaned away and its trailing slash dropped, while its escaped form is
+	// kept, so an escaped dot segment reaches the backend as written and is not decoded.
+	t.Run("under a target base path that needs cleaning", func(t *testing.T) {
+		for _, base := range targetBasePathsNeedingCleaning() {
+			for _, route := range routes {
+				spelling := route.spellings[len(route.spellings)-1]
+				t.Run(base.raw+"/"+route.name+"/"+spelling, func(t *testing.T) {
+					backend := newTestBackend(t, route.respond)
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + base.raw)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					var requestBody io.Reader
+					if route.body != "" {
+						requestBody = strings.NewReader(route.body)
+					}
+					rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					want := base.cleaned + route.path
+					if received.EscapedPath != want {
+						t.Errorf("backend path: want %q, got %q", want, received.EscapedPath)
+					}
+					if strings.Contains(received.EscapedPath, "//") {
+						t.Errorf("backend path: want a single slash where the target path joins the route, got %q",
+							received.EscapedPath)
+					}
+					if strings.Contains(base.raw, "%2E") && !strings.Contains(received.EscapedPath, "%2E%2E") {
+						t.Errorf("backend path: want the escaped dot segment of the target path kept as written, got %q",
+							received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected backend path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					route.handled(t, proxy, rec)
 				})
 			}
 		}
