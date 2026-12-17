@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/hekmon/httplog/v3"
@@ -23,7 +24,13 @@ func rewriteRequestURL(req *http.Request, target *url.URL) {
 	req.URL.Scheme = target.Scheme
 	req.URL.Host = target.Host
 	req.Host = target.Host
-	req.URL.Path = path.Join(target.Path, req.URL.Path)
+	// path.Join cleans the path it returns, which also drops a trailing slash: put it
+	// back so the backend receives the path the client asked for.
+	joined := path.Join(target.Path, req.URL.Path)
+	if strings.HasSuffix(req.URL.Path, "/") && !strings.HasSuffix(joined, "/") {
+		joined += "/"
+	}
+	req.URL.Path = joined
 	req.URL.RawPath = ""
 	targetQuery := target.RawQuery
 	if targetQuery == "" || req.URL.RawQuery == "" {

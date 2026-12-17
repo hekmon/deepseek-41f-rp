@@ -257,6 +257,24 @@ func TestHealthAndPassthrough(t *testing.T) {
 			t.Errorf("body: want it unchanged, got %q", got)
 		}
 	})
+
+	t.Run("catch-all request with a trailing slash", func(t *testing.T) {
+		for _, sent := range []string{"/custom/path/?x=1", "/v1/embeddings/", "/v1/models/"} {
+			t.Run(sent, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+				proxy := newTestProxy(t, testConfig(), backend)
+				proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+				received := backend.last(t)
+				wantPath, wantQuery, _ := strings.Cut(sent, "?")
+				if received.Path != wantPath {
+					t.Errorf("path: want %q, got %q", wantPath, received.Path)
+				}
+				if received.Query != wantQuery {
+					t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+				}
+			})
+		}
+	})
 }
 
 // repeatingReader yields size bytes of a filler byte without holding them in memory.
