@@ -75,8 +75,10 @@ func TestCommand(t *testing.T) {
 		cmd := command(io.Discard, noEnv)
 		// the usage urfave/cli prints with the refusal goes nowhere in a test
 		cmd.Writer, cmd.ErrWriter = io.Discard, io.Discard
+		// --port 0 fails the configuration validation, so that a regression of OnlyOnce
+		// fails here instead of starting the proxy on port 9000 and hanging the test
 		err := cmd.Run(context.Background(), []string{"deepseek-41f-rp",
-			"--served-model", "one", "--served-model", "two"})
+			"--port", "0", "--served-model", "one", "--served-model", "two"})
 		if err == nil || !strings.Contains(err.Error(), "can't duplicate this flag") {
 			t.Errorf("want the repeated flag refused, got %v", err)
 		}

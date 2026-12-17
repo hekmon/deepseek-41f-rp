@@ -110,9 +110,9 @@ func journalPriority(level slog.Level) string {
 	}
 }
 
-// printExitError prints to logs the error the proxy exits with: outside the logs, for a command
-// line failing before they exist (a configuration that does not load), but with the priority of an
-// error in the journal, where it would otherwise be taken for information.
+// printExitError prints to logs the error the proxy exits with: a configuration or startup error,
+// printed outside the logs, before they exist or instead of them, with the priority of an error in
+// the journal only (where it would otherwise be taken for information).
 func printExitError(logs io.Writer, err error) {
 	prefix := ""
 	if isJournalStream(logs) {
