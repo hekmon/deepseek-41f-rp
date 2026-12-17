@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,11 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hekmon/httplog/v3"
-	autoslog "github.com/iguanesolutions/auto-slog/v2"
-	sysd "github.com/iguanesolutions/go-systemd/v6"
-	sysdnotify "github.com/iguanesolutions/go-systemd/v6/notify"
 )
 
 const (
@@ -27,6 +25,9 @@ const (
 var (
 	logger           *slog.Logger
 	modifiedRequests atomic.Int64
+	// statusInterval is how often the proxy renders its status for systemd, which it sends only
+	// when it changed. A variable for tests.
+	statusInterval = 10 * time.Second
 )
 
 // newServeMux builds the routing table of the proxy.
@@ -62,10 +63,33 @@ func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map
 	return mux
 }
 
+// newHTTPClient returns the HTTP client forwarding requests to the backend, from the default
+// transport of the process.
+func newHTTPClient() (*http.Client, error) {
+	return newHTTPClientFrom(http.DefaultTransport)
+}
+
+// newHTTPClientFrom returns an HTTP client whose transport is a clone of defaultTransport: the
+// connections are its own, setting the configuration on http.DefaultTransport would change a
+// global of the process, and a bare http.Transport loses the defaults (proxy from the environment,
+// dial and handshake timeouts, expect-continue timeout, idle connections, HTTP/2 attempt). It has
+// no timeout: LLM inference duration is client-dependent, and a client disconnect cancels the
+// request upstream.
+func newHTTPClientFrom(defaultTransport http.RoundTripper) (*http.Client, error) {
+	transport, ok := defaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("the default HTTP transport was replaced")
+	}
+	return &http.Client{Transport: transport.Clone()}, nil
+}
+
 func main() {
+	// before anything inherits the environment it names the socket in
+	notifier := takeNotifySocket()
 	cfg, err := LoadConfig()
 	if err != nil {
-		log.Fatalf("load config: %s\n", err)
+		printExitError(os.Stderr, fmt.Errorf("load config: %w", err))
+		os.Exit(1)
 	}
 
 	// Build the virtual model registry
@@ -74,10 +98,7 @@ func main() {
 
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
-	logger = autoslog.NewLogger(slog.HandlerOptions{
-		AddSource: logLevel <= slog.LevelDebug,
-		Level:     logLevel,
-	})
+	logger = slog.New(newLogHandler(os.Stderr, logLevel))
 	// Warn if COMPLETE log level is enabled
 	if cfg.LogLevel == COMPLETE_LEVEL {
 		logger.Warn("COMPLETE log level enabled - full request/response bodies will be logged, including potentially sensitive data",
@@ -96,27 +117,28 @@ func main() {
 		ResponseDumpLogLevel: COMPLETE,
 	})
 	// Create pooled HTTP client for forwarding requests
-	httpClient := cleanhttp.DefaultPooledClient()
+	httpClient, err := newHTTPClient()
+	if err != nil {
+		logger.Error("failed to build the HTTP client", slog.Any("error", err))
+		os.Exit(1)
+	}
+	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
+	// Client disconnect cancels the request context, which propagates to the upstream.
 	server := &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
 		Handler: newServeMux(httpClient, backendURL, cfg, profiles, httplogger),
+		// net/http would otherwise print its errors through the log package, outside the logs
+		ErrorLog: log.New(&errorLog{logger: logger}, "", 0),
 	}
-	// Prepare clean stop
-	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
-	// Client disconnect cancels the request context, which propagates to the upstream.
+	// Listening is the last step of the startup: a port already taken fails it here, before
+	// anything tells systemd the proxy is ready.
+	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port))
+	if err != nil {
+		logger.Error("failed to start HTTP server", "err", err)
+		os.Exit(1)
+	}
 	signalStopCtx, signalStopCtxCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer signalStopCtxCancel()
-	go cleanStop(signalStopCtx, server)
-
-	// Handle systemd if needed
-	if invocationID, sysdStarted := sysd.GetInvocationID(); sysdStarted {
-		logger.Info("systemd detected, activating systemd integration",
-			slog.String("invocation_id", invocationID),
-		)
-		go systemdIntegration(signalStopCtx, httplogger)
-	} else {
-		logger.Debug("systemd not detected, skipping systemd integration")
-	}
 
 	// Start server
 	logger.Info("starting reverse proxy server",
@@ -130,46 +152,100 @@ func main() {
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		logger.Error("failed to start HTTP server", "err", err)
+	if err := serve(signalStopCtx, logger, listener, notifier, server, httplogger); err != nil {
+		logger.Error("failed to serve HTTP", "err", err)
 		os.Exit(1)
 	}
 }
 
-func systemdIntegration(signalStopCtx context.Context, httplogger *httplog.Logger) {
-	var err error
-	if err = sysdnotify.Ready(); err != nil {
-		logger.Error("failed to send systemd ready notification", "err", err)
+// serve serves the proxy on listener until ctx is done. It returns early if serving fails, the
+// error of the server (a closed listener, http.ErrServerClosed, counting as a clean end).
+// Started by systemd with Type=notify, it tells it the proxy is ready once the server accepts, its
+// status while serving (see runStatus), and stopping before the in-flight requests are drained: the
+// listener is closed at once, and Shutdown gets stopTimeout to let the requests under way end
+// before the remaining connections are cut.
+func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, notifier notifier, server *http.Server,
+	httplogger *httplog.Logger) error {
+	served := make(chan error, 1)
+	go func() {
+		served <- server.Serve(listener)
+	}()
+	// The listener accepts already: with Type=notify, systemctl start returns now, or reports the
+	// failure of any step of the startup before.
+	if err := notifier.notify("READY=1"); err != nil {
+		logger.Warn("failed to tell systemd the proxy is ready", "error", err)
 	}
-	sysdUpdateTicker := time.NewTicker(time.Minute)
-	defer sysdUpdateTicker.Stop()
-	for {
-		select {
-		case <-sysdUpdateTicker.C:
-			logger.Debug("sending systemd status notification")
-			if err = sysdnotify.Status(fmt.Sprintf("Modified %d requests on the %d proxified",
-				modifiedRequests.Load(),
-				httplogger.TotalRequests(),
-			)); err != nil {
-				logger.Error("failed to send systemd status notification", "err", err)
-			}
-		case <-signalStopCtx.Done():
-			if err = sysdnotify.Stopping(); err != nil {
-				logger.Error("failed to send systemd stopping notification", "err", err)
-			}
-			return
+	statusCtx, stopStatus := context.WithCancel(ctx)
+	statusDone := make(chan struct{})
+	go func() {
+		defer close(statusDone)
+		runStatus(statusCtx, logger, notifier, listener.Addr().String(),
+			func() uint64 { return httplogger.TotalRequests() },
+			func() int64 { return modifiedRequests.Load() },
+		)
+	}()
+	defer func() {
+		stopStatus()
+		<-statusDone
+	}()
+	select {
+	case err := <-served:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("failed to serve: %w", err)
 		}
+		return nil
+	case <-ctx.Done():
 	}
-}
-
-func cleanStop(signalStopCtx context.Context, server *http.Server) {
-	<-signalStopCtx.Done()
+	// Whatever stops the proxy (SIGINT or SIGTERM from systemd), systemd shows it stopping while the
+	// requests in flight drain.
+	if err := notifier.notify("STOPPING=1"); err != nil {
+		logger.Warn("failed to tell systemd the proxy is stopping", "error", err)
+	}
 	logger.Info("shutting down HTTP server...",
 		slog.Duration("grace_period", stopTimeout),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
-	if err := server.Shutdown(ctx); err != nil {
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("failed to shutdown HTTP server properly", "err", err)
+		_ = server.Close()
+	}
+	return nil
+}
+
+// runStatus tells systemd the status line of the proxy serving at address, now then every
+// statusInterval, until ctx is done. requests and modified give the counts the line shows, once
+// serving: the line is sent only when it changed since it was last told, and a failure to tell it
+// is logged once, until a notification succeeds again.
+func runStatus(ctx context.Context, logger *slog.Logger, notifier notifier, address string,
+	requests func() uint64, modified func() int64) {
+	line := func() string {
+		return fmt.Sprintf("serving on %s · %d requests served · %d modified",
+			address, requests(), modified())
+	}
+	sent, failing := "", false
+	tell := func() {
+		status := line()
+		if status == sent {
+			return
+		}
+		if err := notifier.notify("STATUS=" + status); err != nil {
+			if !failing {
+				logger.Warn("failed to tell systemd the status of the proxy", "error", err)
+				failing = true
+			}
+			return
+		}
+		sent, failing = status, false
+	}
+	ticker := time.NewTicker(statusInterval)
+	defer ticker.Stop()
+	for {
+		tell()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }

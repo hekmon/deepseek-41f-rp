@@ -227,10 +227,10 @@ thinking = message.reasoning_content or message.reasoning
 
 The proxy includes native systemd support for production deployments:
 
-- **Type**: `notify` - The proxy signals readiness to systemd automatically
-- **Status Updates**: Sends periodic status updates to systemd showing processed request counts
-- **Graceful Shutdown**: Properly signals systemd when stopping
-- **Journald Logging**: Structured logging output is compatible with journald
+- **Type**: `notify` - The proxy tells systemd it is ready once its listening port is bound and it is serving requests, so `systemctl start` returns on a proxy that answers. A startup that fails, the port already in use for example, exits without telling systemd anything, so `systemctl start` reports the failure.
+- **Status Updates**: `systemctl status` shows a one-line status of the running proxy - the listening address, the number of requests served and the number of requests modified - sent when one of those values changes, not on a fixed timer.
+- **Graceful Shutdown**: On `SIGINT` or `SIGTERM` the proxy tells systemd it is stopping before it drains, then lets the requests in flight end for up to 3 minutes. Set `TimeoutStopSec` to at least that grace period (180 seconds; the systemd default of 90 seconds is shorter), so that systemd does not kill the proxy while it drains.
+- **Journald Logging**: Log lines go to standard error as text. When standard error is the journal (the stream systemd names in `JOURNAL_STREAM`), each line carries a syslog priority prefix instead of its own time and level, which the journal records itself: `journalctl` colours warnings and errors, and `journalctl -p warning` filters them. Anywhere else, standard error included when it goes to a terminal or to a file, the lines keep their time and level.
 
 Example systemd unit file:
 
@@ -246,6 +246,7 @@ Group=deepseek-41f-rp
 ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "deepseek-ai/DeepSeek-V4.1-Flash" -virtual-model-prefix "deepseek41f"
 Restart=on-failure
 Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
+TimeoutStopSec=180
 
 [Install]
 WantedBy=multi-user.target
@@ -259,7 +260,9 @@ sudo chown deepseek-41f-rp:deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
 
 ## Graceful Shutdown
 
-The server supports graceful shutdown with a 3-minute timeout to allow in-flight requests to complete. Send `SIGINT` or `SIGTERM` to initiate shutdown. When running under systemd, the proxy will automatically signal the service manager when ready and during shutdown.
+The server supports graceful shutdown with a 3-minute timeout to allow in-flight requests to complete. Send `SIGINT` or `SIGTERM` to initiate shutdown: the listening address closes at once, so no new request is accepted, and the requests already in flight get up to 3 minutes to end before the remaining connections are closed.
+
+When running under systemd, the proxy tells the service manager it is stopping before it drains, and the unit's `TimeoutStopSec` must cover the grace period: set it to at least 180 seconds. The systemd default of 90 seconds is shorter than the 3-minute grace, and systemd would kill the proxy in the middle of the drain.
 
 ## Known Backend Limitations
 
