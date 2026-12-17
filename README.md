@@ -128,7 +128,7 @@ Ask for reasoning off with `none` or `chat`, either as the effort value or, with
 
 ## Sampling Parameters
 
-For every virtual model on Chat Completions and Responses, the proxy fills in the recommended values `temperature` 1.0 and `top_p` 1.0.
+DeepSeek v4.1 Flash's recommended sampling values are `temperature` 1.0 and `top_p` 1.0 — the same in every reasoning mode, thinking and non-thinking (`<prefix>-instruct`) alike. Those are the values the model expects, and that is why the proxy applies them to every virtual model on Chat Completions and Responses.
 
 | `-enforce-sampling-params` | Behaviour |
 |----------------------------|-----------|
