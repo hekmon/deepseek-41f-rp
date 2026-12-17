@@ -356,28 +356,38 @@ func TestHealthAndPassthrough(t *testing.T) {
 	})
 
 	t.Run("catch-all request with an escaped path under a target base path", func(t *testing.T) {
-		for _, sent := range []string{"/custom/a%2Fb", "/custom/a%2Fb/?x=1", "/custom/path/"} {
-			t.Run(sent, func(t *testing.T) {
-				backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
-				proxy := newTestProxy(t, testConfig(), backend)
-				base, err := url.Parse(backend.server.URL + "/base")
-				if err != nil {
-					t.Fatalf("parse the fake backend URL: %v", err)
-				}
-				proxy.target = base
-				rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
-				if rec.Code != http.StatusOK {
-					t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
-				}
-				received := backend.last(t)
-				wantPath, wantQuery, _ := strings.Cut(sent, "?")
-				if want := "/base" + wantPath; received.EscapedPath != want {
-					t.Errorf("path: want %q, got %q", want, received.EscapedPath)
-				}
-				if received.Query != wantQuery {
-					t.Errorf("query: want %q, got %q", wantQuery, received.Query)
-				}
-			})
+		// The base path of the target reaches the backend in its escaped form, in front of
+		// the path the client spelled, escaped spelling included.
+		for _, basePath := range []string{"/base", "/my%2Fbase", "/%2E%2E/base"} {
+			for _, sent := range []string{"/custom/a%2Fb", "/custom/a%2Fb/?x=1", "/custom/path/"} {
+				t.Run(basePath+"/"+sent, func(t *testing.T) {
+					backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + basePath)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+					if rec.Code != http.StatusOK {
+						t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					wantPath, wantQuery, _ := strings.Cut(sent, "?")
+					want := basePath + wantPath
+					if received.EscapedPath != want {
+						t.Errorf("path: want %q, got %q", want, received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					if received.Query != wantQuery {
+						t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+					}
+				})
+			}
 		}
 	})
 }
@@ -485,29 +495,42 @@ func TestFixedRoutePaths(t *testing.T) {
 		}
 	}
 
+	// A target base path reaches the backend in front of the route's literal path, and it
+	// keeps its own spelling: an escaped separator or an escaped dot segment in the base
+	// path is not decoded on its way to the backend.
 	t.Run("under a target base path", func(t *testing.T) {
-		for _, route := range routes {
-			spelling := route.spellings[len(route.spellings)-1]
-			t.Run(route.name+"/"+spelling, func(t *testing.T) {
-				backend := newTestBackend(t, route.respond)
-				proxy := newTestProxy(t, testConfig(), backend)
-				base, err := url.Parse(backend.server.URL + "/base")
-				if err != nil {
-					t.Fatalf("parse the fake backend URL: %v", err)
-				}
-				proxy.target = base
-				var requestBody io.Reader
-				if route.body != "" {
-					requestBody = strings.NewReader(route.body)
-				}
-				rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
-				if rec.Code != http.StatusOK {
-					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
-				}
-				if got, want := backend.last(t).EscapedPath, "/base"+route.path; got != want {
-					t.Errorf("backend path: want %q, got %q", want, got)
-				}
-			})
+		for _, basePath := range []string{"/base", "/my%2Fbase", "/%2E%2E/base"} {
+			for _, route := range routes {
+				spelling := route.spellings[len(route.spellings)-1]
+				t.Run(basePath+"/"+route.name+"/"+spelling, func(t *testing.T) {
+					backend := newTestBackend(t, route.respond)
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + basePath)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					var requestBody io.Reader
+					if route.body != "" {
+						requestBody = strings.NewReader(route.body)
+					}
+					rec := proxy.send(t, proxy.mux(), route.method, spelling, requestBody, nil)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					received := backend.last(t)
+					want := basePath + route.path
+					if received.EscapedPath != want {
+						t.Errorf("backend path: want %q, got %q", want, received.EscapedPath)
+					}
+					if wantDecoded, err := url.PathUnescape(want); err != nil {
+						t.Fatalf("unescape the expected backend path: %v", err)
+					} else if received.Path != wantDecoded {
+						t.Errorf("backend decoded path: want %q, got %q", wantDecoded, received.Path)
+					}
+					route.handled(t, proxy, rec)
+				})
+			}
 		}
 	})
 }

@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"path"
 
 	"github.com/hekmon/httplog/v3"
 )
@@ -23,13 +22,14 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 
 		// Create request to backend (clone to copy all headers from incoming request)
 		req := r.Clone(ctx)
-		rewriteRequestURL(req, target)
-		stripHopByHopHeaders(req)
 		// The model list is always fetched from the backend's own /v1/models, whatever
 		// spelling of it the client used: the path replaces the forwarded one, escaped
-		// spelling included.
-		req.URL.Path = path.Join(target.Path, "/v1/models")
+		// spelling included. Replacing it before the URL rewrite lets that rewrite join the
+		// target base path the same escaped way it does for every other route.
+		req.URL.Path = "/v1/models"
 		req.URL.RawPath = ""
+		rewriteRequestURL(req, target)
+		stripHopByHopHeaders(req)
 		req.RequestURI = "" // Clear RequestURI for client request
 
 		// Send request to backend
