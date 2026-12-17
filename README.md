@@ -12,12 +12,12 @@ The proxy covers the Chat Completions, Responses, Completions, Tokenize and Mode
 
 ## Architecture & Design Philosophy
 
-This proxy is an **adaptation layer**. It sits directly in front of an inference server to inject the DeepSeek-specific reasoning parameters, but otherwise preserves native backend behaviour. It does not terminate TLS, authenticate clients, or rate limit, but it passes all headers—including `Authorization`—through to the backend untouched. It shares the backend's exposure boundary: do not expose this proxy to any network you would not expose the backend itself to.
+This proxy is an **adaptation layer**. It sits directly in front of an inference server to inject the DeepSeek-specific reasoning parameters, but otherwise preserves native backend behaviour. It does not terminate TLS, authenticate clients, or rate limit, but it passes all headers—including `Authorization`—through to the backend untouched, except `Host`, which is set to the `-target` host so the backend routes the request. It shares the backend's exposure boundary: do not expose this proxy to any network you would not expose the backend itself to.
 
 - **No artificial timeouts:** LLM inference duration is inherently unpredictable. The proxy does not impose global request or response timeouts. Client disconnects cancel the request context, which propagates upstream immediately.
 - **Full body materialization:** Request bodies are read entirely into memory to allow JSON rewriting (100 MiB of body are accepted on `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions` and `POST /tokenize`, and a larger body is refused with HTTP 413). Non-streaming responses are also read in full to rewrite the model name and the reasoning fields. Streaming responses are processed incrementally (event by event, 10 MiB per event) and are not held in memory.
 - **Single-target only:** The proxy forwards to one backend. It is not a load balancer.
-- **Backend-agnostic:** The same mechanism works on vLLM and on Basalt: the reasonings the backends report in their payloads (`reasoning`/`reasoning_content`, the `models` key, `response.model`) drive the rewrites, so no backend flag is needed. Request paths are forwarded as they are; `-target` is only the origin.
+- **Backend-agnostic:** The same mechanism works on vLLM and on Basalt: the reasonings the backends report in their payloads (`reasoning`/`reasoning_content`, the `models` key, `response.model`) drive the rewrites, so no backend flag is needed. Request paths are forwarded as they are—percent-encoding and a trailing slash included—except on `GET /v1/models`, which always asks the backend for its own `/v1/models`; `-target` is only the origin, plus the base path of its URL when it has one.
 
 ## Core Functionality
 
@@ -125,7 +125,7 @@ A fixed model ignores the effort in the request entirely — a valid value, an i
 - **`POST /tokenize`**: a request whose body carries a `messages` array and names a virtual model gets the chat transforms (model swap, effort members as `chat_template_kwargs.reasoning_effort`, request reasoning mirror). Any other body — a raw `prompt`, `content`, or a `messages` that is not an array — only gets the model name. A `model` member that is absent or empty is accepted and replaced by the served model; a present `model` that is not a string, or a non-empty string that is not a virtual model, is refused with HTTP 400.
 - **`GET /v1/models`**: the backend model list enriched with the virtual models.
 - **`GET /health`**: `{"status":"healthy"}`.
-- **All other paths**: forwarded to the backend with their method, path, query, headers and body unchanged; the backend's status, headers and body come back unchanged.
+- **All other paths**: forwarded to the backend with their method, path (percent-encoding and trailing slash preserved), query, headers and body unchanged—`Host` excepted, set to the `-target` host; the backend's status, headers and body come back unchanged.
 
 A request body that is not a single JSON object — including the JSON value `null` — is refused with HTTP 400 on the four JSON POST routes, before anything else is looked at. A missing, non-string or unknown `model` on `/v1/chat/completions`, `/v1/responses` or `/v1/completions` is refused with HTTP 400, and no request is made to the backend.
 
@@ -148,13 +148,14 @@ Only those two members are ever written, on `/v1/chat/completions` and `/v1/resp
 - **Streaming `/v1/chat/completions`**: every SSE data line whose payload is a JSON object with a string `model` member is rewritten — the `model` becomes the virtual model name and each `choices[].delta` gets the reasoning mirror — and re-serialised as `data: ` followed by its JSON. Every other line (event names, comments such as `: keep-alive`, blank separators, `[DONE]`, and data lines whose payload is not such an object) is relayed unchanged and in order.
 - **`/v1/responses`**: a string top-level `model` member is set to the virtual model name; on a stream, a data line whose payload carries a `response` object with a string `model` member has that `response.model` set, and every other line is relayed unchanged.
 - **`/v1/completions`**: a string top-level `model` member, or a string `model` member of a stream chunk, is set to the virtual model name; nothing else changes.
+- **A rewritten SSE data line keeps the line terminator bytes the backend sent**: an event the backend terminated with a blank line keeps its LF bytes, and a final line the backend left unterminated stays unterminated.
 - **A success body that is not a JSON object** (on the three completion routes) is relayed to the client byte for byte, with its status and headers.
 - **Backend errors** are relayed unchanged on every route: same status code, same headers with hop-by-hop headers removed, same body bytes. The proxy does not translate backend validation errors.
 - **Hop-by-hop headers** (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`) are never forwarded in either direction.
 
 ### `/v1/models` Enrichment
 
-The proxy fetches `GET /v1/models` from the backend and exposes one entry per virtual model in `data`. Each entry is a clone of the served model's entry with its `id` set to the virtual model name; every other member is copied verbatim, and every other top-level member of the backend body is left as it was.
+The proxy fetches `GET /v1/models` from the backend and exposes one entry per virtual model in `data`. Each entry is a clone of the served model's entry with its `id` set to the virtual model name; every other member is copied verbatim. Every other top-level member of the backend body is left as it was, apart from `data` and the `models` member of a backend that lists its models under that key: both carry the virtual entries, as described below.
 
 The served model's entry is read from the backend's **reference list**: its top-level `models` member when that member is a JSON array (as Basalt lists them), and otherwise its `data` member when that member is a JSON array. A body with neither has no reference list.
 
@@ -180,7 +181,7 @@ These are properties of the backends, not of the proxy. The proxy relays what th
 - **The `chat` off value is rejected by both backends.** With `-chat-reasoning-effort` true the proxy sends the chat template's own value `chat`, which every endpoint tested refuses: Basalt answers HTTP 400, and vLLM answers HTTP 400 at the top level, HTTP 500 inside `chat_template_kwargs` on `/v1/chat/completions` and HTTP 400 inside `chat_template_kwargs` on `/tokenize`. Leave the option off unless the backend accepts the template's own value.
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It accepts `{"content": "..."}` and answers `{"tokens": [...]}` with no `count` field and no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt's `/v1/messages/count_tokens` ignores effort, `chat_template_kwargs` and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`; the proxy provides no chat-prompt token counting there.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It was measured only on a few payloads (a default request, a request with reasoning off, a request with a low effort, and one with an explicit numeric `chat_template_kwargs.reasoning_effort`), all of which matched. Assistant `reasoning_content`/`reasoning` is not rendered by that endpoint, and there is no guarantee for arbitrary messages, templates or other vLLM versions.
-- **Session affinity is the backend's business.** The proxy forwards every non-hop-by-hop header and every unknown body member unchanged and guarantees no session affinity of its own; whether a backend binds a request to a session is up to that backend.
+- **Session affinity is the backend's business.** The proxy forwards every non-hop-by-hop header — `Host` excepted, set to the `-target` host — and every unknown body member unchanged, and guarantees no session affinity of its own; whether a backend binds a request to a session is up to that backend.
 - **Reasoning fields are mirrored without inventing any.** A response whose messages carry no reasoning at all is relayed without reasoning members, and a backend error is relayed with its own text.
 - **Transport and stream limits.** There are no global request or response timeouts (a client disconnect propagates upstream); streaming responses are relayed event by event with a 10 MiB per-event buffer; SSE events are split on LF blank lines, so a backend that delimits SSE with CRLF is not covered by the streaming guarantees; a streaming response that fails after its headers were sent ends at the point of failure and the proxy adds no error status or body; a request path that is not in canonical form is answered with HTTP 307 by the router before any handler runs, and `GET` patterns also match `HEAD`.
 
@@ -309,7 +310,7 @@ The server supports graceful shutdown with a 3-minute timeout to allow in-flight
 go vet ./... && go test -race ./...
 ```
 
-The unit suite is hermetic: the backend is an `httptest` server (or an HTTP transport) inside the test process, so it needs no network, no credentials and no backend. It covers configuration loading and validation, the virtual model registry, the model swap, the effort mapping and rejection rules, the effort member stripping, the sampling policy, the reasoning mirror, the response and stream rewrites, the `/tokenize` and `/v1/models` transforms, the backend error relay, the body limit and the failure statuses.
+The unit suite is hermetic: the backend is an `httptest` server (or an HTTP transport) inside the test process, so it needs no network, no credentials and no backend. It covers configuration loading and validation, the virtual model registry, the model swap, the effort mapping and rejection rules, the effort member stripping, the sampling policy, the reasoning mirror, the response and stream rewrites, the request paths forwarded to the backend, the `/tokenize` and `/v1/models` transforms, the backend error relay, the body limit and the failure statuses, including a stream that fails after its status was sent.
 
 Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend and is gated on an environment variable:
 

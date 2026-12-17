@@ -347,4 +347,45 @@ func TestResponsesStreamRewrite(t *testing.T) {
 	if !reflect.DeepEqual(payload["response"], wantResponse) {
 		t.Errorf("response: want %v, got %v", wantResponse, payload["response"])
 	}
+
+	// A rewritten data line keeps the line terminator bytes the backend sent: the trailing
+	// fragment of a stream that the backend left unterminated stays unterminated, and no
+	// line feed is added or dropped.
+	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
+		for _, terminator := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "no terminator", raw: ""},
+			{name: "one line feed", raw: "\n"},
+		} {
+			t.Run(terminator.name, func(t *testing.T) {
+				first := "data: " + marshalJSONNoTest(map[string]any{
+					"type":     "response.output_text.delta",
+					"response": map[string]any{"id": "resp-1", "model": testServedModel},
+				}) + "\n\n"
+				tail := "data: " + marshalJSONNoTest(map[string]any{
+					"type":     "response.output_text.delta",
+					"response": map[string]any{"id": "resp-2", "model": testServedModel},
+				}) + terminator.raw
+				backend := newTestBackend(t, sseResponder(first, tail))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.post(t, proxy.responses(), "/v1/responses",
+					map[string]any{"model": virtualModel, "input": "hello", "stream": true})
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				want := "data: " + marshalJSONNoTest(map[string]any{
+					"type":     "response.output_text.delta",
+					"response": map[string]any{"id": "resp-1", "model": virtualModel},
+				}) + "\n\n" + "data: " + marshalJSONNoTest(map[string]any{
+					"type":     "response.output_text.delta",
+					"response": map[string]any{"id": "resp-2", "model": virtualModel},
+				}) + terminator.raw
+				if got := rec.Body.String(); got != want {
+					t.Errorf("stream: want %q, got %q", want, got)
+				}
+			})
+		}
+	})
 }

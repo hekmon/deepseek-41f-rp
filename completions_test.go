@@ -666,6 +666,36 @@ func TestStreamingChatRewrite(t *testing.T) {
 	if !reflect.DeepEqual(delta, wantDelta) {
 		t.Errorf("delta: want %v, got %v", wantDelta, delta)
 	}
+
+	// A rewritten data line keeps the line terminator bytes the backend sent: the trailing
+	// fragment of a stream that the backend left unterminated stays unterminated, and no
+	// line feed is added or dropped.
+	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
+		for _, terminator := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "no terminator", raw: ""},
+			{name: "one line feed", raw: "\n"},
+		} {
+			t.Run(terminator.name, func(t *testing.T) {
+				first := "data: " + marshalJSONNoTest(map[string]any{"model": testServedModel, "id": "chunk-1"}) + "\n\n"
+				tail := "data: " + marshalJSONNoTest(map[string]any{"model": testServedModel, "id": "chunk-2"}) + terminator.raw
+				backend := newTestBackend(t, sseResponder(first, tail))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+					map[string]any{"model": virtualModel, "messages": []any{}, "stream": true})
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				want := "data: " + marshalJSONNoTest(map[string]any{"model": virtualModel, "id": "chunk-1"}) + "\n\n" +
+					"data: " + marshalJSONNoTest(map[string]any{"model": virtualModel, "id": "chunk-2"}) + terminator.raw
+				if got := rec.Body.String(); got != want {
+					t.Errorf("stream: want %q, got %q", want, got)
+				}
+			})
+		}
+	})
 }
 
 // TestLegacyCompletions covers /v1/completions: only the model swap is applied to the
@@ -759,6 +789,43 @@ func TestLegacyCompletions(t *testing.T) {
 		}
 		if relayed[2] != "data: [DONE]" {
 			t.Errorf("[DONE]: want %q, got %q", "data: [DONE]", relayed[2])
+		}
+	})
+
+	// A rewritten data line keeps the line terminator bytes the backend sent: the trailing
+	// fragment of a stream that the backend left unterminated stays unterminated, and no
+	// line feed is added or dropped.
+	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
+		for _, terminator := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "no terminator", raw: ""},
+			{name: "one line feed", raw: "\n"},
+		} {
+			t.Run(terminator.name, func(t *testing.T) {
+				first := "data: " + marshalJSONNoTest(map[string]any{
+					"id": "cmpl-1", "model": testServedModel, "text": "once",
+				}) + "\n\n"
+				tail := "data: " + marshalJSONNoTest(map[string]any{
+					"id": "cmpl-2", "model": testServedModel, "text": " upon",
+				}) + terminator.raw
+				backend := newTestBackend(t, sseResponder(first, tail))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.post(t, proxy.completions(), "/v1/completions",
+					map[string]any{"model": testPrefix, "prompt": "hi", "stream": true})
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				want := "data: " + marshalJSONNoTest(map[string]any{
+					"id": "cmpl-1", "model": testPrefix, "text": "once",
+				}) + "\n\n" + "data: " + marshalJSONNoTest(map[string]any{
+					"id": "cmpl-2", "model": testPrefix, "text": " upon",
+				}) + terminator.raw
+				if got := rec.Body.String(); got != want {
+					t.Errorf("stream: want %q, got %q", want, got)
+				}
+			})
 		}
 	})
 }

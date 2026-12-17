@@ -199,6 +199,23 @@ func TestModelsVirtualList(t *testing.T) {
 			t.Errorf("models: want a copy of data, got %v versus %v", response["models"], response["data"])
 		}
 	})
+
+	// The model list is always fetched from the backend's own /v1/models, whatever
+	// spelling of the path the client used to reach the handler.
+	t.Run("the backend is asked for its own /v1/models", func(t *testing.T) {
+		for _, sent := range []string{"/v1/models", "/v1/%6Dodels", "/v1/mode%6Cs"} {
+			t.Run(sent, func(t *testing.T) {
+				proxy := newJSONProxy(t, testConfig(), http.StatusOK, modelsBody(servedModelEntry()))
+				rec := proxy.send(t, proxy.models(), http.MethodGet, sent, nil, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := proxy.backend.last(t).EscapedPath; got != "/v1/models" {
+					t.Errorf("backend path: want %q, got %q", "/v1/models", got)
+				}
+			})
+		}
+	})
 }
 
 // TestModelsReasoningAdaptation covers the reasoning object of the virtual model entries:

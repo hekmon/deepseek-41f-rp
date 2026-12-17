@@ -25,7 +25,11 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		req := r.Clone(ctx)
 		rewriteRequestURL(req, target)
 		stripHopByHopHeaders(req)
+		// The model list is always fetched from the backend's own /v1/models, whatever
+		// spelling of it the client used: the path replaces the forwarded one, escaped
+		// spelling included.
 		req.URL.Path = path.Join(target.Path, "/v1/models")
+		req.URL.RawPath = ""
 		req.RequestURI = "" // Clear RequestURI for client request
 
 		// Send request to backend

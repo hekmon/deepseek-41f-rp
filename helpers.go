@@ -24,14 +24,24 @@ func rewriteRequestURL(req *http.Request, target *url.URL) {
 	req.URL.Scheme = target.Scheme
 	req.URL.Host = target.Host
 	req.Host = target.Host
+	// Join the escaped paths rather than the decoded ones: the percent-encoding the client
+	// sent must reach the backend as it was sent, an escaped / above all, which decoding
+	// first would turn into a plain path separator.
+	clientPath := req.URL.EscapedPath()
+	joined := path.Join(target.EscapedPath(), clientPath)
 	// path.Join cleans the path it returns, which also drops a trailing slash: put it
 	// back so the backend receives the path the client asked for.
-	joined := path.Join(target.Path, req.URL.Path)
-	if strings.HasSuffix(req.URL.Path, "/") && !strings.HasSuffix(joined, "/") {
+	if strings.HasSuffix(clientPath, "/") && !strings.HasSuffix(joined, "/") {
 		joined += "/"
 	}
-	req.URL.Path = joined
-	req.URL.RawPath = ""
+	// The transport writes the escaped path, so the URL carries the joined spelling as
+	// its raw path and, for the code that reads the decoded one, the path it escapes to.
+	// Both spellings come from Go's own escaping, so the join holds no malformed escape
+	// and the unescape cannot fail.
+	if decoded, err := url.PathUnescape(joined); err == nil {
+		req.URL.Path = decoded
+		req.URL.RawPath = joined
+	}
 	targetQuery := target.RawQuery
 	if targetQuery == "" || req.URL.RawQuery == "" {
 		req.URL.RawQuery = targetQuery + req.URL.RawQuery
@@ -558,12 +568,15 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, logger *sl
 
 // rewriteSSEEvent rewrites the payload of every SSE data line of an event that rewrite
 // accepts. All other lines — event names, comments, blank separators, [DONE] and payloads
-// rewrite declines — are relayed byte for byte, and an event without a rewritten line is
-// returned unchanged. A rewritten line is re-serialised as "data: " followed by the JSON
-// text rewrite returned.
+// rewrite declines — are relayed byte for byte, the line terminators included, and an
+// event without a rewritten line is returned unchanged. A rewritten line is re-serialised
+// as "data: " followed by the JSON text rewrite returned.
 func rewriteSSEEvent(event []byte, rewrite func(payload []byte) ([]byte, bool)) []byte {
-	// Event includes trailing \n\n — trim it for processing, re-add at end
+	// Trim the line terminators for processing and put the very same bytes back at the
+	// end: an event the backend terminated with a blank line keeps its LF bytes, and a
+	// trailing fragment the backend left unterminated stays unterminated.
 	trimmed := bytes.TrimRight(event, "\n")
+	terminator := event[len(trimmed):]
 	var lines [][]byte
 	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
 		lines = append(lines, line)
@@ -590,8 +603,8 @@ func rewriteSSEEvent(event []byte, rewrite func(payload []byte) ([]byte, bool)) 
 		return event
 	}
 
-	// Reassemble event with its original \n\n terminator
+	// Reassemble the event with the terminator the backend sent
 	result := bytes.Join(lines, []byte("\n"))
-	result = append(result, []byte("\n\n")...)
+	result = append(result, terminator...)
 	return result
 }

@@ -24,9 +24,12 @@ const (
 type recordedRequest struct {
 	Method string
 	Path   string
-	Query  string
-	Header http.Header
-	Body   []byte
+	// EscapedPath is the request path as the backend received it, percent-encoding
+	// included, which is what the client sent.
+	EscapedPath string
+	Query       string
+	Header      http.Header
+	Body        []byte
 	// BodyLength is how many bytes the backend read from the request body. A backend built
 	// by newDiscardBackend keeps no body bytes, only this length.
 	BodyLength int
@@ -63,10 +66,11 @@ func newRecordingBackend(t *testing.T, respond func(w http.ResponseWriter), keep
 	backend := &testBackend{respond: respond, keepBody: keepBody}
 	backend.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		record := recordedRequest{
-			Method: r.Method,
-			Path:   r.URL.Path,
-			Query:  r.URL.RawQuery,
-			Header: r.Header.Clone(),
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			EscapedPath: r.URL.EscapedPath(),
+			Query:       r.URL.RawQuery,
+			Header:      r.Header.Clone(),
 		}
 		if keepBody {
 			body, err := io.ReadAll(r.Body)

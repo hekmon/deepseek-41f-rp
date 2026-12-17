@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/hekmon/httplog/v3"
 )
 
 // failingTransport fails every request with a fixed error.
@@ -36,6 +40,49 @@ type readErrorBody struct{}
 
 func (readErrorBody) Read([]byte) (int, error) { return 0, errors.New("body read failed") }
 func (readErrorBody) Close() error             { return nil }
+
+// midStreamErrorTransport answers every request with a 200 event stream whose body yields
+// one chunk and then fails, as a backend that breaks in the middle of a stream does.
+type midStreamErrorTransport struct {
+	chunk string
+}
+
+func (t midStreamErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       &midStreamErrorBody{remaining: []byte(t.chunk)},
+		Request:    req,
+	}, nil
+}
+
+// midStreamErrorBody yields its chunk on the first read and fails on the next one.
+type midStreamErrorBody struct {
+	remaining []byte
+}
+
+func (b *midStreamErrorBody) Read(p []byte) (int, error) {
+	if len(b.remaining) == 0 {
+		return 0, errors.New("stream read failed")
+	}
+	n := copy(p, b.remaining)
+	b.remaining = b.remaining[n:]
+	return n, nil
+}
+
+func (b *midStreamErrorBody) Close() error { return nil }
+
+// statusRecorder records every status a handler writes, so a test can tell a late second
+// WriteHeader from the status the response started with.
+type statusRecorder struct {
+	*httptest.ResponseRecorder
+	statuses []int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.statuses = append(r.statuses, code)
+	r.ResponseRecorder.WriteHeader(code)
+}
 
 // newClientProxy builds a proxy over a chosen backend client and target, so a test can
 // make the backend unreachable or unreadable without a server.
@@ -275,6 +322,64 @@ func TestHealthAndPassthrough(t *testing.T) {
 			})
 		}
 	})
+
+	// The backend receives the escaped path the client sent, byte for byte, whether or not
+	// the request carries a trailing slash or a query.
+	t.Run("catch-all request with an escaped path", func(t *testing.T) {
+		for _, sent := range []string{
+			"/custom/a%2Fb",
+			"/custom/a%2Fb/",
+			"/custom/a%2Fb?x=1&y=two",
+			"/custom/a%2Fb/?x=1",
+			"/custom/a%23b/",
+			"/custom/sp%20ace/",
+			"/custom/%2E%2E/x",
+			"/v1/models%2F",
+		} {
+			t.Run(sent, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+				if rec.Code != http.StatusOK {
+					t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				received := backend.last(t)
+				wantPath, wantQuery, _ := strings.Cut(sent, "?")
+				if received.EscapedPath != wantPath {
+					t.Errorf("path: want %q, got %q", wantPath, received.EscapedPath)
+				}
+				if received.Query != wantQuery {
+					t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+				}
+			})
+		}
+	})
+
+	t.Run("catch-all request with an escaped path under a target base path", func(t *testing.T) {
+		for _, sent := range []string{"/custom/a%2Fb", "/custom/a%2Fb/?x=1", "/custom/path/"} {
+			t.Run(sent, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+				proxy := newTestProxy(t, testConfig(), backend)
+				base, err := url.Parse(backend.server.URL + "/base")
+				if err != nil {
+					t.Fatalf("parse the fake backend URL: %v", err)
+				}
+				proxy.target = base
+				rec := proxy.send(t, proxy.mux(), http.MethodGet, sent, nil, nil)
+				if rec.Code != http.StatusOK {
+					t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				received := backend.last(t)
+				wantPath, wantQuery, _ := strings.Cut(sent, "?")
+				if want := "/base" + wantPath; received.EscapedPath != want {
+					t.Errorf("path: want %q, got %q", want, received.EscapedPath)
+				}
+				if received.Query != wantQuery {
+					t.Errorf("query: want %q, got %q", wantQuery, received.Query)
+				}
+			})
+		}
+	})
 }
 
 // repeatingReader yields size bytes of a filler byte without holding them in memory.
@@ -417,6 +522,53 @@ func TestBackendTransportFailure(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestStreamingBodyReadFailure covers a streaming 2xx backend response that fails after the
+// response status has been sent: the client keeps the 2xx it was given and the events
+// relayed up to the failure, with no second status and no error body added.
+func TestStreamingBodyReadFailure(t *testing.T) {
+	// One chunk carries both the members the three routes rewrite: the top-level model of a
+	// chat or completions chunk and the response model of a responses event. Each route
+	// rewrites its own member only.
+	chunk := func(model, responseModel string) string {
+		return "data: " + marshalJSONNoTest(map[string]any{
+			"id":       "chunk-1",
+			"model":    model,
+			"response": map[string]any{"id": "resp-1", "model": responseModel},
+		}) + "\n\n"
+	}
+	backendChunk := chunk(testServedModel, testServedModel)
+
+	for _, route := range jsonRoutes() {
+		if route.name == "tokenize" {
+			continue // /tokenize reads its response in one piece, it does not stream
+		}
+		relayedChunk := chunk(testPrefix, testServedModel)
+		if route.name == "responses" {
+			relayedChunk = chunk(testServedModel, testPrefix)
+		}
+		t.Run(route.name, func(t *testing.T) {
+			client := &http.Client{Transport: midStreamErrorTransport{chunk: backendChunk}}
+			proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+			request := strings.Replace(route.body, `"model":"`+testPrefix+`"`,
+				`"model":"`+testPrefix+`","stream":true`, 1)
+			req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(request))
+			// The handlers expect the request ID the httplog middleware sets.
+			req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
+			rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
+			route.handler(proxy).ServeHTTP(rec, req)
+			if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
+				t.Errorf("statuses written: want only the 200 the stream started with, got %v", rec.statuses)
+			}
+			if rec.Code != http.StatusOK {
+				t.Errorf("status: want 200, got %d", rec.Code)
+			}
+			if got := rec.Body.String(); got != relayedChunk {
+				t.Errorf("body: want the events relayed up to the failure %q, got %q", relayedChunk, got)
+			}
+		})
+	}
 }
 
 // TestNonObjectSuccessBody covers the relay of a non-streaming success response that is not
