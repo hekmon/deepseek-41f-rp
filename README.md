@@ -1,10 +1,12 @@
 # DeepSeek v4.1 Flash Reverse Proxy
 
-Use every DeepSeek v4.1 Flash reasoning mode — **without changing your OpenAI clients**.
+Put the whole DeepSeek v4.1 Flash reasoning scale inside your OpenAI client.
 
-DeepSeek v4.1 Flash reasons by default, and its chat template takes a numeric reasoning effort that decides how much it thinks. Choosing that effort normally means sending a vendor-specific member such as `chat_template_kwargs`, which most OpenAI clients cannot express.
+DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and the standard string efforts are understood, but they land on only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between, and most clients can send nothing else.
 
-**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It publishes each reasoning mode as a model name, so your client only picks a model: the proxy turns that choice into the reasoning effort the backend honours and reports the model name you asked for back to you.
+**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto well-spaced points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
+
+Optionally, `-enable-extended-models` also publishes the levels as preset model names (`<prefix>-instruct`, `<prefix>-thinking-<level>`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
 
 ## Scope
 
@@ -24,8 +26,7 @@ go build -o deepseek-41f-rp .
 ./deepseek-41f-rp \
   -target "http://127.0.0.1:8000" \
   -served-model "deepseek-ai/DeepSeek-V4.1-Flash" \
-  -virtual-model-prefix "deepseek41f" \
-  -enable-extended-models
+  -virtual-model-prefix "deepseek41f"
 ```
 
 Or using environment variables:
@@ -33,11 +34,10 @@ Or using environment variables:
 ```bash
 export DEEPSEEK41F_RP_TARGET="http://127.0.0.1:8000"
 export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
-export DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS="true"
 ./deepseek-41f-rp
 ```
 
-Point your client's base URL at the proxy (`http://localhost:9000/v1`) and use one of the virtual model names below.
+Point your client's base URL at the proxy (`http://localhost:9000/v1`) and use the base model `<prefix>`; add `-enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
 
 ## Configuration
 
@@ -51,7 +51,7 @@ Configure the proxy with command-line flags or environment variables. A set envi
 | `-loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
 | `-served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name the proxy forwards as |
 | `-virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for the virtual model names |
-| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Also expose `<prefix>-instruct` and the six `<prefix>-thinking-<level>` models |
+| `-enable-extended-models` | `DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS` | `false` | Optional preset models: also expose `<prefix>-instruct` and the six `<prefix>-thinking-<level>` names, which pick the effort by model name for clients that cannot send one |
 | `-enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: fill only the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
 | `-chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: ask for reasoning off with `none`. `true`: use the chat template's own value `chat` |
 
@@ -77,6 +77,10 @@ On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that
 
 The prefix (`deepseek41f`) is customizable with `-virtual-model-prefix` to tell deployments apart.
 
+The base model `<prefix>` does the real work: it takes the reasoning effort from the request — the whole ladder, `none` or `chat` for off, or any whole number from 1 to 100 — so nothing has to be enabled for it.
+
+The preset models below are the optional shortcut that `-enable-extended-models` adds, for clients that cannot send a reasoning effort at all. Each one has its effort fixed in its name, so selecting the model is enough:
+
 | Model | Reasoning effort used |
 |-------|-----------------------|
 | `<prefix>` | From the request (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses); `medium` when the request carries none; off when the request asks for reasoning off |
@@ -90,7 +94,9 @@ The prefix (`deepseek41f`) is customizable with `-virtual-model-prefix` to tell 
 
 With `-enable-extended-models=false` only the base model `<prefix>` is served. With `-enable-extended-models=true` all eight are.
 
-**Golden rule:** a fixed model always uses its own reasoning effort. A value the client sends is ignored and never rejected there, which lets a client that cannot express a reasoning effort reach a predefined reasoning profile by simply selecting the model.
+Preset models are not aimed at clients that already let you pick a reasoning effort. They are a bridge for the background or secondary ones that cannot send one — a fast model an editor uses for conversation titles or commit messages, or a memory/dreaming backend making calls of its own — where naming the model is the only lever available. You may not need them at all.
+
+A preset model always uses its own reasoning effort: a value the client sends is ignored there, never rejected.
 
 ## Reasoning Effort
 
@@ -107,7 +113,7 @@ Pick a level and the proxy sends the number the backends understand:
 | `xhigh` | `84` |
 | `max` | `100` |
 
-A client may equally send a whole number between 1 and 100 as a string (`"7"`, `"100"`), which is passed through as that number. Anything else — an unknown name, `0`, `101`, `018`, a JSON number, a boolean, `null`, an array or an object — is refused with HTTP 400 on the base model and never reaches the backend. On a fixed model the effort value your client sends is never read, so it is neither honoured nor refused.
+A client may equally send a whole number between 1 and 100 as a string (`"7"`, `"100"`), which is passed through as that number. Anything else — an unknown name, `0`, `101`, `018`, a JSON number, a boolean, `null`, an array or an object — is refused with HTTP 400 on the base model and never reaches the backend. On a preset model the effort value your client sends is never read, so it is neither honoured nor refused.
 
 Where the value is read from:
 
@@ -118,7 +124,7 @@ Both routes send the effort as the backend expects it and remove any effort or t
 
 ### Reasoning off
 
-Ask for reasoning off with `none` or `chat`, either as the effort value or by selecting `<prefix>-instruct`. By default the proxy tells the backend `none`. With `-chat-reasoning-effort` it sends the chat template's own `chat` value instead — check [Known Backend Limitations](#known-backend-limitations) before turning it on, because the backends tested reject it.
+Ask for reasoning off with `none` or `chat`, either as the effort value or, with the preset models enabled, by selecting `<prefix>-instruct`. By default the proxy tells the backend `none`. With `-chat-reasoning-effort` it sends the chat template's own `chat` value instead — check [Known Backend Limitations](#known-backend-limitations) before turning it on, because the backends tested reject it.
 
 ## Sampling Parameters
 
@@ -145,7 +151,7 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 ## `/v1/models`
 
-The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default, `<prefix>-instruct` advertises no reasoning, and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502.
+The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `-enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502.
 
 ## Token Counting
 
@@ -167,11 +173,11 @@ completion = client.chat.completions.create(
 )
 ```
 
-Omit `reasoning_effort` for the midpoint (`medium`). Send `reasoning_effort="none"` for a non-reasoning answer.
+Omit `reasoning_effort` for the midpoint (`50`). Send `reasoning_effort="none"` for a non-reasoning answer, or a whole number as a string (`"35"`) to reach any point between the ladder levels.
 
-### Fixed model (the effort is chosen by the model name)
+### Preset model (the effort is chosen by the model name)
 
-For clients that expose a limited or mismatched set of `reasoning_effort` levels, name the model instead. Any value the client sends is ignored:
+For a background or secondary client that cannot send a reasoning effort at all — an editor's fast model for conversation titles or commit messages, a memory backend making calls of its own — enable `-enable-extended-models` and name the model instead. Any value the client sends is ignored:
 
 ```python
 completion = client.chat.completions.create(
@@ -237,7 +243,7 @@ After=network.target
 Type=notify
 User=deepseek-41f-rp
 Group=deepseek-41f-rp
-ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "deepseek-ai/DeepSeek-V4.1-Flash" -virtual-model-prefix "deepseek41f" -enable-extended-models
+ExecStart=/usr/local/bin/deepseek-41f-rp -served-model "deepseek-ai/DeepSeek-V4.1-Flash" -virtual-model-prefix "deepseek41f"
 Restart=on-failure
 Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
 
