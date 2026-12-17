@@ -2,7 +2,7 @@
 
 Put the whole DeepSeek v4.1 Flash reasoning scale inside your OpenAI client.
 
-DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and DeepSeek's own three string efforts reach only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between, and most clients can send nothing else.
+DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and DeepSeek's own three string efforts reach only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between. Clients can send other pseudo-standard names some hardcode (`minimal`, `xhigh`, ...), but they do not work on DeepSeek — worse, they can silently select the default — and almost no UI lets you send a raw integer string; that takes the API.
 
 **deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
 
