@@ -37,7 +37,7 @@ export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
 ./deepseek-41f-rp
 ```
 
-Point your client's base URL at the proxy (`http://localhost:9000/v1`) and use the base model `<prefix>`; add `-enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
+Point your client at the proxy root `http://localhost:9000`: the OpenAI-compatible endpoints live under `/v1`, so an OpenAI SDK's `base_url` is `http://localhost:9000/v1` (the SDK appends `/chat/completions`), while `/tokenize` and `/health` are served at the root, as on vLLM. Use the base model `<prefix>`; add `-enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
 
 ## Configuration
 
