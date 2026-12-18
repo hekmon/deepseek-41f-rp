@@ -1,0 +1,112 @@
+# The zips of a release are built here, from its tag, on a machine holding nothing else, and
+# attached to a draft of the release: its notes and its publishing stay a human's.
+name: release
+
+on:
+  push:
+    # a version and nothing else: a tag such as vtest opens no draft
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  # By hand: the zips are built and kept with the run, without a release. What a change to
+  # this file is tried with, a tag being spent otherwise.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The line of Go the releases are built with, taken at its latest patch: a release never
+  # carries a standard library known vulnerable when it was made, whatever the patch go.mod
+  # names as the oldest this module builds with.
+  GO_LINE: "1.27"
+
+jobs:
+  build:
+    name: Build the zips
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_LINE }}
+          check-latest: true
+          # nothing an earlier run left: the modules are downloaded and checked against go.sum
+          cache: false
+      # go version: the Go of the release is read in the log of its run. Linux only, the
+      # platforms the release serves: macOS and Windows builds are a local toolchain's.
+      - name: Build
+        run: |
+          set -euo pipefail
+          go version
+          # The zips are written outside the checkout, and moved into it once both are built: a
+          # file of the run's own left in the checkout marks it modified, so the second target
+          # would stamp its version with a "+dirty" suffix, naming its zip and the sums after
+          # something no tag carries.
+          staging=$(mktemp -d)
+          trap 'rm -rf "${staging}"' EXIT
+          version=""
+          for arch in amd64 arm64; do
+            echo "Compiling deepseek-41f-rp for linux/${arch}..."
+            # no cgo: static binaries, independent of the libc of the machine building them
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="-s" -o deepseek-41f-rp .
+            # the version Go stamped, which --version reports (a tag, or a pseudo-version,
+            # "+dirty" for uncommitted changes), rather than git describe, which only agrees
+            # with it on a clean tag
+            version=$(go version -m deepseek-41f-rp | awk '$1 == "mod" { print $3 }')
+            if [ -z "${version}" ]; then
+              echo "deepseek-41f-rp: no module version in the linux/${arch} binary" >&2
+              exit 1
+            fi
+            zip -9 "${staging}/deepseek-41f-rp_${version}_linux_${arch}.zip" deepseek-41f-rp
+            rm deepseek-41f-rp
+            echo
+          done
+          mv "${staging}"/deepseek-41f-rp_*.zip .
+          # the same version for both zips of a run: it names their sums file
+          shasum -a 256 deepseek-41f-rp_"${version}"_*.zip > "deepseek-41f-rp_${version}_SHA256SUMS"
+          ls -l deepseek-41f-rp*
+      # the zips and their sums are named after the version Go stamped, which is the tag only
+      # when the checkout is on it, unmodified: files named otherwise are not the ones of this tag
+      - name: Check the files carry the tag
+        if: github.event_name == 'push'
+        run: test -f "deepseek-41f-rp_${GITHUB_REF_NAME}_SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zips
+          path: |
+            deepseek-41f-rp*.zip
+            deepseek-41f-rp_*_SHA256SUMS
+          if-no-files-found: error
+          # zips already
+          compression-level: 0
+          retention-days: 7
+
+  draft:
+    name: Draft the release
+    # a pushed tag only: a run by hand stops at its zips
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The only job allowed to write, and it runs nothing of the repository: no checkout, gh on
+    # the files the build left. In a single job, the build would run next to that permission.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zips
+      - name: Check the sums
+        run: shasum -a 256 -c "deepseek-41f-rp_${GITHUB_REF_NAME}_SHA256SUMS"
+      # A draft, which nobody else sees: publishing it is a human's, once its notes written. It
+      # fails where a release of this tag exists, never replacing one.
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "deepseek-41f-rp - $GITHUB_REF_NAME" --notes "" \
+            deepseek-41f-rp*_"${GITHUB_REF_NAME}"_*.zip "deepseek-41f-rp_${GITHUB_REF_NAME}_SHA256SUMS"
