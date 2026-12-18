@@ -345,15 +345,9 @@ func rewriteResponsesPayload(payload []byte, virtualModel string, logger *slog.L
 	if !isObject {
 		return nil, false
 	}
-	modelName, isString := response["model"].(string)
-	if !isString {
+	if !setModelMember(response, virtualModel, logger, "fixing model name in streaming event") {
 		return nil, false
 	}
-	logger.Debug("fixing model name in streaming event",
-		slog.String("original", modelName),
-		slog.String("replacement", virtualModel),
-	)
-	response["model"] = virtualModel
 	rewritten, err := json.Marshal(data)
 	if err != nil {
 		logger.Error("failed to marshal streaming event", slog.Any("error", err))
