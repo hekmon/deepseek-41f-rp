@@ -8,57 +8,46 @@ DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial
 
 Optionally, `--enable-extended-models` also publishes the effort levels and the non-reasoning model as preset model names (`<prefix>-thinking-<level>` and `<prefix>-instruct`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
 
-## Scope
+## Features
 
-Chat Completions, Responses, Completions, Tokenize and Models.
+- **The full reasoning ladder, mapped to DeepSeek's 1–100 scale** — `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, plus any whole number from 1 to 100.
+- **Reasoning off on request** — `none`, `chat`, or the `<prefix>-instruct` model.
+- **Preset model names** (`--enable-extended-models`) for clients that cannot send a reasoning effort at all.
+- **One backend, all the OpenAI-compatible routes** — Chat Completions, Responses, Completions, Tokenize and Models, with streaming relayed as it arrives.
+- **The model name you asked for** in every response and every streamed chunk.
+- **Reasoning text in both fields** — `reasoning_content` and `reasoning` — so a client finds it whichever it reads.
+- **DeepSeek's recommended sampling values** applied automatically.
+- **Token counting** through the backend's own tokenizer, on the same prompt a chat request builds.
+- **Graceful shutdown** with a 3-minute drain, and native systemd support: ready notification, status line, journald logging.
 
 ## Installation
 
-Requirements: Go 1.26 or later. That is the minimum the module declares in [`go.mod`](go.mod), and the toolchain the container image compiles with ([`Dockerfile`](Dockerfile)). The binaries of a `vX.Y.Z` (or `-suffix` pre-release) tag are built with the latest patch of the Go 1.27 line instead (`GO_LINE` in the release workflow, fetched with `check-latest`), so a published release carries a standard library Go still maintains rather than the oldest one the module builds with.
+Pick one of the four ways in.
+
+### Release archive
+
+A published release on the [Releases page](https://github.com/hekmon/deepseek-41f-rp/releases) carries a Linux archive per architecture — `deepseek-41f-rp_<version>_linux_amd64.zip` and `deepseek-41f-rp_<version>_linux_arm64.zip` — with a `deepseek-41f-rp_<version>_SHA256SUMS` file beside them. Each archive holds the `deepseek-41f-rp` binary and, under `contrib/systemd/`, the systemd unit and its example environment file.
+
+```bash
+unzip deepseek-41f-rp_<version>_linux_amd64.zip
+sudo install -Dm755 ./deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
+```
+
+### Build from source
+
+Requires Go 1.26 or later.
 
 ```bash
 go build -o deepseek-41f-rp .
 ```
 
-## Docker
+### Container image
 
-The [`Dockerfile`](Dockerfile) builds a container image holding the binary, the `ca-certificates` a `https` target needs, the `curl` its `HEALTHCHECK` probes with, and an unprivileged `deepseek41frp` user it runs as. The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables, the proxy reading no file ([Configuration](#configuration)).
+`ghcr.io/hekmon/deepseek-41f-rp`, with `:latest` following the stable releases. See [Docker](#docker).
 
-The CI workflow builds the image on every pushed tag that is a semver version — `vX.Y.Z` or a pre-release such as `vX.Y.Z-rc.1`, the same patterns the release workflow uses; a tag such as `vtest` or `v1.2` triggers no run at all, builds nothing and moves no `:latest` — once that run's `test` job (`go vet ./...` and `go test -race ./...`) has passed on it, so a semver tag whose tests fail builds and pushes nothing. The image it pushes goes to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository. The `:latest` tag follows the stable releases only: a stable `vX.Y.Z` tag moves it onto the image it built, while a pre-release such as `vX.Y.Z-rc.1` publishes its own tag and leaves `:latest` where it is.
+### systemd service
 
-```bash
-docker run -d --name deepseek-41f-rp \
-  -p 9000:9000 \
-  -e DEEPSEEK41F_RP_TARGET="http://your-backend:8000" \
-  -e DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash" \
-  ghcr.io/hekmon/deepseek-41f-rp:latest
-```
-
-`your-backend` is a host the container can reach. `-p 9000:9000` publishes the port the proxy listens on inside the container, 9000 by default; if you give it another port, publish that one — `-p 8080:8080 -e DEEPSEEK41F_RP_PORT=8080` — and the image's `HEALTHCHECK` follows it, probing `http://localhost:${DEEPSEEK41F_RP_PORT:-9000}/health`.
-
-An image built from the repository carries no version: `.dockerignore` keeps `.git` out of the build context, so the Go build has no history to stamp into the binary and `--version` reports `(devel)` — in the image CI publishes as well. The image compiles with the `golang:1.26-bookworm` toolchain its `Dockerfile` names, the minimum the module builds with, rather than the Go line a release binary is built with ([Installation](#installation)).
-
-Stopping a container is a graceful shutdown of the proxy, which asks up to 3 minutes for the requests in flight to end ([Graceful Shutdown](#graceful-shutdown)), and Docker's own default is far shorter: `docker stop` sends `SIGTERM` and kills the container 10 seconds later, which cuts off a long response the proxy was still draining. Give the stop the time the drain needs, either per command:
-
-```bash
-docker stop -t 180 deepseek-41f-rp
-```
-
-or on the container's own configuration, with `--stop-timeout 180` on `docker run`. Docker Compose takes the same wait from the service's `stop_grace_period`, 10 seconds when the file leaves it unset, so a Compose file starts the service with:
-
-```yaml
-services:
-  deepseek-41f-rp:
-    image: ghcr.io/hekmon/deepseek-41f-rp:latest
-    environment:
-      DEEPSEEK41F_RP_TARGET: http://your-backend:8000
-      DEEPSEEK41F_RP_SERVED_MODEL_NAME: deepseek-ai/DeepSeek-V4.1-Flash
-    ports:
-      - "9000:9000"
-    stop_grace_period: 3m
-```
-
-A second `SIGTERM` or `SIGINT` during the drain ends the process at once, so a stop that is too short can always be repeated to stop the container sooner. The proxy ends itself on that second signal rather than letting the signal end it, which is what a container's PID 1 needs: Linux discards a signal left at its default disposition for that process, so a container init that only gave its signal handling back would ignore it.
+The unit file and its environment file, installed at `/etc/systemd/system/deepseek-41f-rp.service` and `/etc/deepseek-41f-rp.env`. See [systemd Integration](#systemd-integration).
 
 ## Usage
 
@@ -79,7 +68,7 @@ export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
 
 Point your client at the proxy root `http://localhost:9000`: the OpenAI-compatible endpoints live under `/v1`, so an OpenAI SDK's `base_url` is `http://localhost:9000/v1` (the SDK appends `/chat/completions`), while `/tokenize` and `/health` are served at the root, as on vLLM. Use the base model `<prefix>`; add `--enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
 
-Run it with `--help` (or `-h`) to list the options, and with `--version` (or `-v`) to print the version of the build: the module version Go records in the binary — `(devel)` for a build the Go tool made without the repository's git history, as the container image is ([Docker](#docker)) — the Go version it was built with and the platform (`os/arch`). Neither starts the proxy.
+`--help` (or `-h`) lists the options and `--version` (or `-v`) prints the version and exits; neither starts the proxy. The flags and their environment variables are listed under [Configuration](#configuration).
 
 ## Configuration
 
@@ -101,6 +90,72 @@ A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP
 
 The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, with a port outside 1–65535, or with a `--target` that is not a parsable `http` or `https` URL naming a host — `backend.test:8000`, `ftp://backend.test`, `http://` and `http://[::1` are all refused. A `--target` carrying credentials is refused as well: a URL with a username or a password in it, `http://user:pass@backend.test:8000` or `http://user@backend.test:8000`, stops the proxy at startup, and the error repeats neither the username nor the password — nor does the error of a target that cannot be parsed at all. The proxy never sends a target's credentials anywhere, so a target carrying them is a configuration error it reports rather than a value it drops silently. A base path in the URL is kept and prefixes every forwarded path. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
 
+## Docker
+
+```bash
+docker run -d --name deepseek-41f-rp \
+  -p 9000:9000 \
+  -e DEEPSEEK41F_RP_TARGET="http://your-backend:8000" \
+  -e DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash" \
+  ghcr.io/hekmon/deepseek-41f-rp:latest
+```
+
+The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables: the proxy reads no configuration file.
+
+`your-backend` is a host the container can reach. `-p 9000:9000` publishes the port the proxy listens on inside the container, 9000 by default; if you give it another port, publish that one — `-p 8080:8080 -e DEEPSEEK41F_RP_PORT=8080`. The image's `HEALTHCHECK` follows the port, probing `http://localhost:${DEEPSEEK41F_RP_PORT:-9000}/health`.
+
+Stopping a container is a graceful shutdown of the proxy, which asks up to 3 minutes for the requests in flight to end ([Graceful Shutdown](#graceful-shutdown)), and Docker's own default is far shorter: `docker stop` sends `SIGTERM` and kills the container 10 seconds later, which cuts off a long response the proxy was still draining. Give the stop the time the drain needs, either per command:
+
+```bash
+docker stop -t 180 deepseek-41f-rp
+```
+
+or on the container's own configuration, with `--stop-timeout 180` on `docker run`. Docker Compose takes the same wait from the service's `stop_grace_period`, 10 seconds when the file leaves it unset, so a Compose file starts the service with:
+
+```yaml
+services:
+  deepseek-41f-rp:
+    image: ghcr.io/hekmon/deepseek-41f-rp:latest
+    environment:
+      DEEPSEEK41F_RP_TARGET: http://your-backend:8000
+      DEEPSEEK41F_RP_SERVED_MODEL_NAME: deepseek-ai/DeepSeek-V4.1-Flash
+    ports:
+      - "9000:9000"
+    stop_grace_period: 3m
+```
+
+A second `SIGTERM` or `SIGINT` during the drain ends the process at once, so a stop that is too short can always be repeated to stop the container sooner.
+
+## systemd Integration
+
+The proxy has native systemd support for production deployments:
+
+- **Ready notification** (`Type=notify`): the proxy tells systemd it is ready once its listening port is bound and it is serving requests, so `systemctl start` returns on a proxy that answers. A startup that fails, the port already in use for example, exits without telling systemd anything, so `systemctl start` reports the failure.
+- **Status**: `systemctl status` shows a one-line status of the running proxy — the listening address, the number of requests served and the number of requests modified.
+- **Graceful shutdown**: on `SIGINT` or `SIGTERM` the proxy tells systemd it is stopping before it drains, then lets the requests in flight end for up to 3 minutes. Set `TimeoutStopSec` to at least that grace period (180 seconds; the systemd default of 90 seconds is shorter), so that systemd does not kill the proxy while it drains.
+- **journald logging**: log lines go to standard error as text. When standard error is the journal, each line carries a syslog priority prefix instead of its own time and level, which the journal records itself: `journalctl` colours warnings and errors, and `journalctl -p warning` filters them. Anywhere else, standard error included when it goes to a terminal or to a file, the lines keep their time and level.
+
+The unit and its configuration live in [`contrib/systemd/`](contrib/systemd):
+
+- **`contrib/systemd/deepseek-41f-rp.service`** — a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, and journald output. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory.
+- **`contrib/systemd/deepseek-41f-rp.env`** — the example configuration for `/etc/deepseek-41f-rp.env`: it sets the backend (`DEEPSEEK41F_RP_TARGET`) and the model the backend serves (`DEEPSEEK41F_RP_SERVED_MODEL_NAME`), and lists every other `DEEPSEEK41F_RP_*` setting commented out with its default. The file carries no secrets: the proxy forwards your client's own `Authorization` header upstream.
+
+Install the binary, the unit and the environment file, adjust the backend and model in `/etc/deepseek-41f-rp.env`, and start the service:
+
+```bash
+sudo install -Dm755 ./deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
+sudo install -Dm644 contrib/systemd/deepseek-41f-rp.service /etc/systemd/system/deepseek-41f-rp.service
+sudo install -Dm600 contrib/systemd/deepseek-41f-rp.env /etc/deepseek-41f-rp.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now deepseek-41f-rp
+```
+
+Both files keep those relative paths inside a release archive, so they install straight from a download without a checkout of the source.
+
+The environment file is read when the service starts, and it is required: a missing `/etc/deepseek-41f-rp.env` stops the service at start. Later changes to it take effect with `systemctl restart deepseek-41f-rp` alone — `systemctl daemon-reload` does not reread an environment file and is needed only when the unit file itself changes.
+
+If your systemd is older than a directive the unit file uses, drop the line it does not know and run `systemctl daemon-reload` again.
+
 ## Endpoints
 
 | Route | What you get |
@@ -113,13 +168,13 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 | `GET /health` | `{"status":"healthy"}` |
 | any other path | Forwarded to the backend unchanged |
 
-Routes are matched by method as well as path: the four JSON routes are registered for `POST`, and `/v1/models` and `/health` for `GET` (a `GET` route also answers `HEAD`). A `HEAD /v1/models` is forwarded to the backend the way any request is, and the backend's status and headers are relayed unchanged: there is no body to read, so no virtual model entry is added or adapted. A known path called with another method — `GET /v1/chat/completions`, `POST /health` — matches no route of its own and falls to the catch-all, which forwards it to the backend unchanged.
+Routes are matched by method as well as path: the four JSON routes are `POST`, `/v1/models` and `/health` are `GET`, and everything else — any other path, or a known path called with another method — is forwarded to the backend unchanged.
 
-Requests go to `--target`, and everything the proxy does not need to change travels untouched: your query string, every other body member, and your headers (including `Authorization`), with three exceptions — the hop-by-hop headers are dropped, `Accept-Encoding` is replaced with `identity` on every request the proxy sends to the backend, and the `Host` header is the target's host rather than the one your client sent ([Transport and stream limits](#known-backend-limitations)). It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend. It neither sets nor strips `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: whatever your client sent in those headers is what the backend receives, so a backend behind the proxy must not trust them to learn who is calling, or the proxy must be reachable only by clients you trust. A JSON body is read into a map, so a key repeated in one keeps its last value.
+Requests go to `--target`, and everything the proxy does not need to change travels untouched: your query string, every other body member, and your headers (including `Authorization`), with three exceptions — the hop-by-hop headers are dropped, `Accept-Encoding` is replaced with `identity` on every request the proxy sends to the backend, and the `Host` header is the target's host rather than the one your client sent ([Known Backend Limitations](#known-backend-limitations)). It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend. It neither sets nor strips `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: whatever your client sent in those headers is what the backend receives, so a backend behind the proxy must not trust them to learn who is calling, or the proxy must be reachable only by clients you trust.
 
 Every request the proxy makes to the backend carries `Accept-Encoding: identity`, whatever encoding your client asked for: the client's value is replaced, not forwarded. The proxy compresses no response either, so a client sending `Accept-Encoding: gzip` receives the backend's uncompressed answer, which is a valid HTTP response (a client that advertised gzip has advertised that it accepts an identity one). A backend must honour `identity`: the proxy parses the JSON bodies it rewrites, and a compressed one would not parse. Passthrough and raw `/tokenize` answers are relayed as they came, headers and bytes alike, so whatever the backend sent travels through.
 
-On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text — unless the proxy cannot relay it, a body over the 100 MiB cap it reads into memory for one ([Transport and stream limits](#known-backend-limitations)), which it answers itself with HTTP 502.
+On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text — unless the proxy cannot relay it, a body over the 100 MiB cap it reads into memory for one ([Known Backend Limitations](#known-backend-limitations)), which it answers itself with HTTP 502.
 
 ## Virtual Models
 
@@ -201,8 +256,6 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502. A backend 2xx body that is not a JSON object is answered with HTTP 500, and a body with no reference list to clone the served entry from — no `models` or `data` array, or an empty one — is relayed unchanged.
 
-A `HEAD /v1/models` asks for the same list without its body. It is forwarded to the backend the way any request is, and the backend's status and headers are relayed unadapted: with no body to read there is no served entry to clone, so no virtual model entry is added. The list itself is never read into memory on a `HEAD`: the 100 MiB cap of a `GET` does not apply there, and no size of list answers HTTP 502.
-
 ## Token Counting
 
 `POST /tokenize` forwards to the backend's tokenizer with the same prompt a chat request would build, so on a backend whose `/tokenize` applies the chat template its count matches `usage.prompt_tokens`. A body naming a virtual model with a `messages` array gets the same model, effort and reasoning treatment as a chat request; any other body (a raw `prompt` or `content`) only gets the model name. A `model` member that is absent or empty is filled in with the served model. Messages and tools must be in Chat Completions API format.
@@ -273,44 +326,13 @@ thinking = message.reasoning_content or message.reasoning
 
 ⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). Every request is logged at `INFO` with its headers, and the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key` and `Api-Key` are replaced with `<redacted>` before they are written. Those five are the only ones redacted: every other header value is logged as it came, so a client that carries a secret in a header of its own (`X-My-Token`, say) writes it into the log in plaintext. The `COMPLETE` log level goes further and dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled, saying that request header values outside the sanitized list and those bodies are logged. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
 
-## systemd Integration
-
-The proxy includes native systemd support for production deployments:
-
-- **Type**: `notify` - The proxy tells systemd it is ready once its listening port is bound and it is serving requests, so `systemctl start` returns on a proxy that answers. A startup that fails, the port already in use for example, exits without telling systemd anything, so `systemctl start` reports the failure.
-- **Status Updates**: `systemctl status` shows a one-line status of the running proxy - the listening address, the number of requests served and the number of requests modified. The line is rendered on a 10-second ticker, and sent to systemd only when it differs from the one sent before: a proxy serving no new request sends nothing. Reporting stops before the proxy tells systemd it is stopping, so no status line follows the `STOPPING=1` of a draining proxy.
-- **Graceful Shutdown**: On `SIGINT` or `SIGTERM` the proxy tells systemd it is stopping before it drains, then lets the requests in flight end for up to 3 minutes. Set `TimeoutStopSec` to at least that grace period (180 seconds; the systemd default of 90 seconds is shorter), so that systemd does not kill the proxy while it drains.
-- **Journald Logging**: Log lines go to standard error as text. When standard error is the journal (the stream systemd names in `JOURNAL_STREAM`), each line carries a syslog priority prefix instead of its own time and level, which the journal records itself: `journalctl` colours warnings and errors, and `journalctl -p warning` filters them. Anywhere else, standard error included when it goes to a terminal or to a file, the lines keep their time and level.
-
-The unit and its configuration live in [`contrib/systemd/`](contrib/systemd):
-
-- **`contrib/systemd/deepseek-41f-rp.service`** - a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, journald output, and the hardening a stateless Go daemon can take (`ProtectSystem=strict`, `PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, an empty capability bounding set, and more). It runs as a transient `DynamicUser`: systemd creates an unprivileged user for the service and removes it when the service stops, so no account is created on the host and nothing runs as root. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory. The optional `MemoryHigh` and `MemoryMax` caps are there commented out, inactive: `MemoryHigh` throttles the service at the limit while it keeps serving, `MemoryMax` is a hard limit past which the kernel OOM-kills it.
-- **`contrib/systemd/deepseek-41f-rp.env`** - the example configuration for `/etc/deepseek-41f-rp.env`: it sets the backend (`DEEPSEEK41F_RP_TARGET`) and the model the backend serves (`DEEPSEEK41F_RP_SERVED_MODEL_NAME`), and lists every other `DEEPSEEK41F_RP_*` setting commented out with its default. The file carries no secrets: the proxy forwards your client's own `Authorization` header upstream.
-
-Both files are also shipped in the release zip of a semver tag (`vX.Y.Z` or a `-suffix` pre-release): each `deepseek-41f-rp_<version>_linux_<arch>.zip` holds the binary and both files under `contrib/systemd/`, at the same relative paths as in the repository, so they install straight from a download without a checkout of the source.
-
-Build the binary, then install the binary, the unit and the environment file, adjust the backend and model in `/etc/deepseek-41f-rp.env`, and start the service:
-
-```bash
-go build -o deepseek-41f-rp .
-sudo install -Dm755 ./deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
-sudo install -Dm644 contrib/systemd/deepseek-41f-rp.service /etc/systemd/system/deepseek-41f-rp.service
-sudo install -Dm600 contrib/systemd/deepseek-41f-rp.env /etc/deepseek-41f-rp.env
-sudo systemctl daemon-reload
-sudo systemctl enable --now deepseek-41f-rp
-```
-
-The environment file is read when the service starts, and it is required: a missing `/etc/deepseek-41f-rp.env` stops the service at start. Later changes to it take effect with `systemctl restart deepseek-41f-rp` alone - `systemctl daemon-reload` does not reread an environment file and is needed only when the unit file itself changes.
-
-On a systemd older than some of the hardening directives (notably `ProtectProc=invisible`), drop the unsupported line from the unit file and run `systemctl daemon-reload` again.
-
 ## Graceful Shutdown
 
 The server supports graceful shutdown with a 3-minute timeout to allow in-flight requests to complete. Send `SIGINT` or `SIGTERM` to initiate shutdown: the listening address closes at once, so no new request is accepted, and the requests already in flight get up to 3 minutes to end before the remaining connections are closed.
 
 When running under systemd, the proxy tells the service manager it is stopping before it drains, and the unit's `TimeoutStopSec` must cover the grace period: set it to at least 180 seconds. The systemd default of 90 seconds is shorter than the 3-minute grace, and systemd would kill the proxy in the middle of the drain.
 
-Docker is shorter still: `docker stop` waits 10 seconds before it kills the container, so give it the time the drain needs — `docker stop -t 180`, `--stop-timeout 180` on `docker run`, or `stop_grace_period: 3m` in a Compose file ([Docker](#docker)). A second `SIGINT` or `SIGTERM` ends the drain at once, so a stop that proves too short can be sent again; the proxy exits on it itself, so this holds in a container whose PID 1 it is.
+Docker is shorter still: `docker stop` waits 10 seconds before it kills the container, so give it the time the drain needs — `docker stop -t 180`, `--stop-timeout 180` on `docker run`, or `stop_grace_period: 3m` in a Compose file ([Docker](#docker)). A second `SIGINT` or `SIGTERM` ends the drain at once, so a stop that proves too short can be sent again.
 
 ## Known Backend Limitations
 
@@ -322,27 +344,9 @@ These are properties of the backends the proxy forwards to, not of the proxy: th
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It takes `{"content": "..."}` and has no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt offers no chat-prompt token counting there either: its `/v1/messages/count_tokens` ignores effort and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It holds for the payloads measured (default, reasoning off, a low effort, an explicit numeric effort) but not for arbitrary messages, templates or other vLLM versions. Assistant reasoning is not rendered by that endpoint.
 - **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers (the hop-by-hop headers, `Accept-Encoding` and `Host` aside, on every route) and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
-- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. The server does bound how long a client may take to send the headers of a request (10 seconds) and how long an idle connection is kept (120 seconds); reading a request and writing a response are unbounded. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A request body that ends before the length it declared, or that cannot be read at all, is answered with HTTP 400 and never reaches the backend. Those four routes send the body they rewrote, of a length the proxy knows itself, so the backend receives it under that `Content-Length` and with no chunked framing, whether the client sent a chunked body or a fixed-length one. A single streamed SSE event is capped at 10 MiB. A backend may end an SSE event with a blank line of LF or of CRLF; the terminator it used is preserved as the proxy relays the event. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
-- **Backend response size cap.** The backend bodies the proxy reads into memory — a non-streaming completion answer or error, a `/tokenize` answer and a `GET /v1/models` list — are capped at 100 MiB. A larger one is answered with HTTP 502 and the proxy's own JSON error, with no part of the backend's body forwarded. Passthrough answers and SSE streams are not read into memory and keep streaming as they arrive. A rewritten streaming answer drops any `Content-Length` the backend declared for it, which would cut the rewritten stream short; error streams and catch-all relays keep the length the backend declared. A body the proxy reads and relays in one piece is written with a `Content-Length` of the bytes it writes whenever the backend declared one; when the backend declared none the proxy adds no `Content-Length`, and the framing of the answer is the HTTP server's: a `Content-Length` of its own for a response it buffers whole before sending, a chunked body otherwise, or one ended by closing the connection when the client speaks HTTP/1.0.
+- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. The server bounds how long a client may take to send the headers of a request (10 seconds) and how long an idle connection is kept (120 seconds); reading a request and writing a response are unbounded. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A request body that ends before the length it declared, or that cannot be read at all, is answered with HTTP 400 and never reaches the backend. A single streamed SSE event is capped at 10 MiB. A backend may end an SSE event with a blank line of LF or of CRLF; the terminator it used is preserved as the proxy relays the event. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
+- **Backend response size cap.** The backend bodies the proxy reads into memory — a non-streaming completion answer or error, a `/tokenize` answer and a `GET /v1/models` list — are capped at 100 MiB. A larger one is answered with HTTP 502 and the proxy's own JSON error, with no part of the backend's body forwarded. Passthrough answers and SSE streams are not read into memory and keep streaming as they arrive.
 - **Encoding between the proxy and the backend.** Every request the proxy makes to the backend asks for its answer as it is — `Accept-Encoding: identity`, on the four JSON routes, `/tokenize`, `/v1/models` and the catch-all alike — replacing whatever encoding the client asked for, and the proxy compresses nothing itself. A client sending `Accept-Encoding: gzip` therefore receives the backend's uncompressed answer, which is a valid HTTP response. The backend must honour `identity`: the JSON bodies the proxy parses and rewrites are ones a compressed answer would not let it read. A passthrough or raw `/tokenize` answer is relayed byte for byte with the headers the backend sent, compressed or not.
-
-## Testing
-
-```bash
-# Same gate as CI
-go vet ./... && go test -race ./...
-```
-
-The unit suite needs no network, no credentials and no backend: it starts its own stand-in backend inside the test process.
-
-Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend, and the live integration tests require a vLLM-shaped one: a messages-form `/tokenize` answering with a numeric `count`. They are gated on an environment variable:
-
-```bash
-DEEPSEEK41F_RP_TEST_TARGET_URL="http://127.0.0.1:8000" go test -run Integration -v .
-# optional overrides:
-# DEEPSEEK41F_RP_TEST_SERVED_MODEL=deepseek-ai/DeepSeek-V4.1-Flash
-# DEEPSEEK41F_RP_TEST_API_KEY=...   (falls back to VLLM_API_KEY)
-```
 
 ## License
 
