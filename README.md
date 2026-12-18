@@ -4,7 +4,7 @@ Put the whole DeepSeek v4.1 Flash reasoning scale inside your OpenAI client.
 
 DeepSeek v4.1 Flash reasons by default and has an internal reasoning-effort dial from 1 to 100. Clients ask for an effort the standard way — `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses — and DeepSeek's own three string efforts reach only three points of that dial: `low` at 50, `high` at 75, `max` at 100. Nothing below the midpoint, nothing in between. Clients can send other pseudo-standard names some hardcode (`minimal`, `xhigh`, ...), but they do not work on DeepSeek — worse, they can silently select the default — and almost no UI lets you send a raw integer string; that takes the API.
 
-**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It leaves your client's effort field where it is and maps the standard effort ladder onto points of the model's scale — `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off — so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
+**deepseek-41f-rp** is a lightweight HTTP reverse proxy that sits in front of an OpenAI-compatible backend serving DeepSeek v4.1 Flash (a vLLM gateway or Basalt). It reads the effort your client asked for where its API puts it — it does not forward that field as sent — and maps the standard effort ladder onto points of the model's scale: `minimal` 18, `low` 27, `medium` 50, `high` 61, `xhigh` 84, `max` 100, with `none` or `chat` for reasoning off. The backend receives the number a level stands for, so the ladder spreads across the 1–100 scale instead of clustering at 50, 75 and 100, and a request that names no effort gets the midpoint `50`. A whole number from 1 to 100 is accepted as well, for reaching any other point of the dial.
 
 Optionally, `--enable-extended-models` also publishes the effort levels and the non-reasoning model as preset model names (`<prefix>-thinking-<level>` and `<prefix>-instruct`), a shortcut for a background or secondary client that cannot send a reasoning effort at all; a client that can pick an effort does not need it.
 
@@ -19,6 +19,22 @@ Requirements: Go 1.26 or later.
 ```bash
 go build -o deepseek-41f-rp .
 ```
+
+## Docker
+
+The [`Dockerfile`](Dockerfile) builds a container image holding the binary, the `ca-certificates` a `https` target needs, and an unprivileged `deepseek41frp` user it runs as. The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables, the proxy reading no file ([Configuration](#configuration)).
+
+The CI workflow builds the image on every pushed tag whose name starts with `v`, and pushes it to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>` and as `:latest`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository.
+
+```bash
+docker run -d --name deepseek-41f-rp \
+  -p 9000:9000 \
+  -e DEEPSEEK41F_RP_TARGET="http://your-backend:8000" \
+  -e DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash" \
+  ghcr.io/hekmon/deepseek-41f-rp:latest
+```
+
+`your-backend` is a host the container can reach. `-p 9000:9000` publishes the port the proxy listens on inside the container, 9000 by default; if you give it another port, publish that one — `-p 8080:8080 -e DEEPSEEK41F_RP_PORT=8080` — and the image's `HEALTHCHECK` follows it, probing `http://localhost:${DEEPSEEK41F_RP_PORT:-9000}/health`.
 
 ## Usage
 
@@ -51,7 +67,7 @@ A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP
 |------|---------------------|---------|-------------|
 | `--listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
 | `--port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on (1–65535) |
-| `--target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | Backend address; a path in this URL prefixes every forwarded path |
+| `--target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | The backend to forward to: an `http` or `https` URL naming a host, with an optional base path that prefixes every forwarded path |
 | `--loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
 | `--served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name the proxy forwards as |
 | `--virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for the virtual model names |
@@ -59,7 +75,7 @@ A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP
 | `--enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: fill only the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
 | `--chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: ask for reasoning off with `none`. `true`: use the chat template's own value `chat` |
 
-The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, or with a port outside 1–65535. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
+The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, with a port outside 1–65535, or with a `--target` that is not a parsable `http` or `https` URL naming a host — `backend.test:8000`, `ftp://backend.test`, `http://` and `http://[::1` are all refused. A base path in the URL is kept and prefixes every forwarded path. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
 
 ## Endpoints
 
@@ -73,7 +89,9 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 | `GET /health` | `{"status":"healthy"}` |
 | any other path | Forwarded to the backend unchanged |
 
-Requests go to `--target`, and everything the proxy does not need to change travels untouched: your headers (including `Authorization`), query string, and every other body member. It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend.
+Routes are matched by method as well as path: the four JSON routes are registered for `POST`, and `/v1/models` and `/health` for `GET` (a `GET` route also answers `HEAD`). A known path called with another method — `GET /v1/chat/completions`, `POST /health` — matches no route of its own and falls to the catch-all, which forwards it to the backend unchanged.
+
+Requests go to `--target`, and everything the proxy does not need to change travels untouched: your query string, every other body member, and your headers (including `Authorization`) save the hop-by-hop headers and, on a streaming JSON request, `Accept-Encoding` ([Transport and stream limits](#known-backend-limitations)). It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend. It neither sets nor strips `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: whatever your client sent in those headers is what the backend receives, so a backend behind the proxy must not trust them to learn who is calling, or the proxy must be reachable only by clients you trust. A JSON body is read into a map, so a key repeated in one keeps its last value.
 
 On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text.
 
@@ -219,27 +237,29 @@ thinking = message.reasoning_content or message.reasoning
 
 | Level | Description |
 |-------|-------------|
-| `COMPLETE` | Most verbose - includes the HTTP request and response bodies, up to 64 KiB each |
+| `COMPLETE` | Most verbose - includes the original request, the rewritten request and the response bodies, up to 64 KiB each |
 | `DEBUG` | Debug information including parameter application details |
 | `INFO` | General operational information |
 | `WARN` | Warning messages |
 | `ERROR` | Error messages only |
 
-⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). The `COMPLETE` log level dumps the request and response bodies in plaintext, up to 64 KiB each; a body over that cap is not logged, only its size is. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
+⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). The `COMPLETE` log level dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
 
 ## systemd Integration
 
 The proxy includes native systemd support for production deployments:
 
 - **Type**: `notify` - The proxy tells systemd it is ready once its listening port is bound and it is serving requests, so `systemctl start` returns on a proxy that answers. A startup that fails, the port already in use for example, exits without telling systemd anything, so `systemctl start` reports the failure.
-- **Status Updates**: `systemctl status` shows a one-line status of the running proxy - the listening address, the number of requests served and the number of requests modified - sent when one of those values changes, not on a fixed timer.
+- **Status Updates**: `systemctl status` shows a one-line status of the running proxy - the listening address, the number of requests served and the number of requests modified. The line is rendered on a 10-second ticker, and sent to systemd only when it differs from the one sent before: a proxy serving no new request sends nothing.
 - **Graceful Shutdown**: On `SIGINT` or `SIGTERM` the proxy tells systemd it is stopping before it drains, then lets the requests in flight end for up to 3 minutes. Set `TimeoutStopSec` to at least that grace period (180 seconds; the systemd default of 90 seconds is shorter), so that systemd does not kill the proxy while it drains.
 - **Journald Logging**: Log lines go to standard error as text. When standard error is the journal (the stream systemd names in `JOURNAL_STREAM`), each line carries a syslog priority prefix instead of its own time and level, which the journal records itself: `journalctl` colours warnings and errors, and `journalctl -p warning` filters them. Anywhere else, standard error included when it goes to a terminal or to a file, the lines keep their time and level.
 
 The unit and its configuration live in [`contrib/systemd/`](contrib/systemd):
 
-- **`contrib/systemd/deepseek-41f-rp.service`** - a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, journald output, and the hardening a stateless Go daemon can take (`ProtectSystem=strict`, `PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, an empty capability bounding set, and more). It runs as a transient `DynamicUser`: systemd creates an unprivileged user for the service and removes it when the service stops, so no account is created on the host and nothing runs as root. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory.
+- **`contrib/systemd/deepseek-41f-rp.service`** - a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, journald output, and the hardening a stateless Go daemon can take (`ProtectSystem=strict`, `PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, an empty capability bounding set, and more). It runs as a transient `DynamicUser`: systemd creates an unprivileged user for the service and removes it when the service stops, so no account is created on the host and nothing runs as root. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory. The optional `MemoryHigh` and `MemoryMax` caps are there commented out, inactive: `MemoryHigh` throttles the service at the limit while it keeps serving, `MemoryMax` is a hard limit past which the kernel OOM-kills it.
 - **`contrib/systemd/deepseek-41f-rp.env`** - the example configuration for `/etc/deepseek-41f-rp.env`: it sets the backend (`DEEPSEEK41F_RP_TARGET`) and the model the backend serves (`DEEPSEEK41F_RP_SERVED_MODEL_NAME`), and lists every other `DEEPSEEK41F_RP_*` setting commented out with its default. The file carries no secrets: the proxy forwards your client's own `Authorization` header upstream.
+
+Both files are also shipped in the release zip of a `vX.Y.Z` tag: each `deepseek-41f-rp_<version>_linux_<arch>.zip` holds the binary and both files under `contrib/systemd/`, at the same relative paths as in the repository, so they install straight from a download without a checkout of the source.
 
 Build the binary, then install the binary, the unit and the environment file, adjust the backend and model in `/etc/deepseek-41f-rp.env`, and start the service:
 
@@ -272,7 +292,7 @@ These are properties of the backends the proxy forwards to, not of the proxy. Th
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It takes `{"content": "..."}` and has no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt offers no chat-prompt token counting there either: its `/v1/messages/count_tokens` ignores effort and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It holds for the payloads measured (default, reasoning off, a low effort, an explicit numeric effort) but not for arbitrary messages, templates or other vLLM versions. Assistant reasoning is not rendered by that endpoint.
 - **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
-- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A single streamed SSE event is capped at 10 MiB. SSE events must be delimited by LF blank lines, so a backend that uses CRLF is not covered. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
+- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. The server does bound how long a client may take to send the headers of a request (10 seconds) and how long an idle connection is kept (120 seconds); reading a request and writing a response are unbounded. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A single streamed SSE event is capped at 10 MiB. A backend may end an SSE event with a blank line of LF or of CRLF; the terminator it used is preserved as the proxy relays the event. On a streaming JSON request — one of the three completion routes with `"stream": true` — the proxy drops the client's `Accept-Encoding` header, so its transport negotiates the compression itself and undoes it before the proxy rewrites the events; every other request forwards `Accept-Encoding` as it came. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
 
 ## Testing
 

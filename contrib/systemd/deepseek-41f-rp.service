@@ -45,5 +45,11 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
+# Optional caps on the memory the service may use, inactive as shipped. MemoryHigh throttles
+# the service once it crosses the limit and it keeps serving, slower; MemoryMax is a hard
+# limit, and the kernel OOM-kills the service if it asks for more.
+#MemoryHigh=1G
+#MemoryMax=2G
+
 [Install]
 WantedBy=multi-user.target

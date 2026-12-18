@@ -7,7 +7,7 @@ ARG app_tag=bookworm-slim
 FROM ${go_build_image}:${go_build_tag} AS go_build
 RUN mkdir -p /build
 WORKDIR /build
-ADD . /build
+COPY . /build
 RUN go build -v -trimpath -ldflags "-s -w" -o deepseek-41f-rp .
 
 FROM ${app_image}:${app_tag}
@@ -21,5 +21,6 @@ EXPOSE 9000
 
 ENTRYPOINT ["/usr/bin/deepseek-41f-rp"]
 
+# The port is the proxy's own setting: probe the one DEEPSEEK41F_RP_PORT names, 9000 otherwise
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:9000/health || exit 1
+    CMD curl -f "http://localhost:${DEEPSEEK41F_RP_PORT:-9000}/health" || exit 1

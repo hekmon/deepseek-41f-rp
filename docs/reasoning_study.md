@@ -194,7 +194,7 @@ These temp-1 held-out token stats are secondary/supportive: they show 18 and 27 
 
 ## 6. Reverse-proxy implementation notes
 
-_These notes are the reverse-proxy guidance as measured on 2026-12-17; the [README](../README.md) describes the proxy's current behaviour._
+_These notes are the reverse-proxy guidance as measured on 2026-12-17 and are kept as measured; the [README](../README.md) describes the proxy's current behaviour. This note, of 2026-12-18, records the two places where the two differ. Reasoning off is sent as `"none"` by default, as item 3 below recommends, and as the chat template's own `"chat"` value only when the proxy is started with `--chat-reasoning-effort`: the option exists, it is off by default, and the backends measured here reject the value it asks for, which is the measurement behind item 3. A ladder level reaches the backend as the number §1 gives, a JSON number under `chat_template_kwargs.reasoning_effort` on Chat Completions and a decimal string under `reasoning.effort` on Responses, never the label._
 
 1. Map proxy-facing labels to numeric `reasoning_effort` strings exactly as in §1: `minimal="18"`, `low="27"`, `medium="50"`, `high="61"`, `xhigh="84"`, `max="100"`.
 2. **When the client omits effort, inject default `"50"` (`medium`).** Do not leave it unset — Basalt's native fallback is 75, which is not in this ladder. `50` is the conservative midpoint/policy default (flat measured quality; more headroom than the flat cheap cluster; slightly cheaper than old default 75); efficiency-focused callers can explicitly request `minimal`/`low`.

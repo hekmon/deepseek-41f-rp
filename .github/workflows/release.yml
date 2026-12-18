@@ -59,7 +59,13 @@ jobs:
               echo "deepseek-41f-rp: no module version in the linux/${arch} binary" >&2
               exit 1
             fi
-            zip -9 "${staging}/deepseek-41f-rp_${version}_linux_${arch}.zip" deepseek-41f-rp
+            # the systemd unit and its example environment file travel with the binary, under
+            # the relative paths they have in the repository, so a host installing from the
+            # zip needs no checkout
+            zip -9 "${staging}/deepseek-41f-rp_${version}_linux_${arch}.zip" \
+              deepseek-41f-rp \
+              contrib/systemd/deepseek-41f-rp.service \
+              contrib/systemd/deepseek-41f-rp.env
             rm deepseek-41f-rp
             echo
           done
