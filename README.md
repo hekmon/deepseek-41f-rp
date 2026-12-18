@@ -234,31 +234,25 @@ The proxy includes native systemd support for production deployments:
 - **Graceful Shutdown**: On `SIGINT` or `SIGTERM` the proxy tells systemd it is stopping before it drains, then lets the requests in flight end for up to 3 minutes. Set `TimeoutStopSec` to at least that grace period (180 seconds; the systemd default of 90 seconds is shorter), so that systemd does not kill the proxy while it drains.
 - **Journald Logging**: Log lines go to standard error as text. When standard error is the journal (the stream systemd names in `JOURNAL_STREAM`), each line carries a syslog priority prefix instead of its own time and level, which the journal records itself: `journalctl` colours warnings and errors, and `journalctl -p warning` filters them. Anywhere else, standard error included when it goes to a terminal or to a file, the lines keep their time and level.
 
-Example systemd unit file:
+The unit and its configuration live in [`contrib/systemd/`](contrib/systemd):
 
-```ini
-[Unit]
-Description=DeepSeek v4.1 Flash Reverse Proxy
-After=network.target
+- **`contrib/systemd/deepseek-41f-rp.service`** - a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, journald output, and the hardening a stateless Go daemon can take (`ProtectSystem=strict`, `PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, an empty capability bounding set, and more). It runs as a transient `DynamicUser`: systemd creates an unprivileged user for the service and removes it when the service stops, so no account is created on the host and nothing runs as root. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory.
+- **`contrib/systemd/deepseek-41f-rp.env`** - the example configuration for `/etc/deepseek-41f-rp.env`: it sets the backend (`DEEPSEEK41F_RP_TARGET`) and the model the backend serves (`DEEPSEEK41F_RP_SERVED_MODEL_NAME`), and lists every other `DEEPSEEK41F_RP_*` setting commented out with its default. The file carries no secrets: the proxy forwards your client's own `Authorization` header upstream.
 
-[Service]
-Type=notify
-User=deepseek-41f-rp
-Group=deepseek-41f-rp
-ExecStart=/usr/local/bin/deepseek-41f-rp --served-model "deepseek-ai/DeepSeek-V4.1-Flash" --virtual-model-prefix "deepseek41f"
-Restart=on-failure
-Environment=DEEPSEEK41F_RP_LOGLEVEL=INFO
-TimeoutStopSec=180
+Build the binary, then install the binary, the unit and the environment file, adjust the backend and model in `/etc/deepseek-41f-rp.env`, and start the service:
 
-[Install]
-WantedBy=multi-user.target
-```
-
-⚠️ **Security Best Practice**: Always run the proxy under a dedicated, unprivileged user account (e.g., `deepseek-41f-rp`). Never run as root. Create the user with:
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin deepseek-41f-rp
-sudo chown deepseek-41f-rp:deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
+go build -o deepseek-41f-rp .
+sudo install -Dm755 ./deepseek-41f-rp /usr/local/bin/deepseek-41f-rp
+sudo install -Dm644 contrib/systemd/deepseek-41f-rp.service /etc/systemd/system/deepseek-41f-rp.service
+sudo install -Dm600 contrib/systemd/deepseek-41f-rp.env /etc/deepseek-41f-rp.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now deepseek-41f-rp
 ```
+
+The environment file is read when the service starts, and it is required: a missing `/etc/deepseek-41f-rp.env` stops the service at start. Later changes to it take effect with `systemctl restart deepseek-41f-rp` alone - `systemctl daemon-reload` does not reread an environment file and is needed only when the unit file itself changes.
+
+On a systemd older than some of the hardening directives (notably `ProtectProc=invisible`), drop the unsupported line from the unit file and run `systemctl daemon-reload` again.
 
 ## Graceful Shutdown
 
