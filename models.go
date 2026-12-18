@@ -14,7 +14,7 @@ import (
 // models handles GET /v1/models: it fetches the backend model list and exposes one entry
 // per virtual model, each cloned from the served model's entry.
 func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	virtualModels []string) http.HandlerFunc {
+	virtualModels []string, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logger := logger.With(httplog.GetReqIDSLogAttr(ctx))
@@ -36,7 +36,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		resp, err := httpCli.Do(req)
 		if err != nil {
 			logger.Error("failed to fetch models from backend", slog.Any("error", err))
-			httpError(ctx, w, http.StatusBadGateway)
+			httpError(ctx, w, http.StatusBadGateway, logger)
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -46,7 +46,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			logger.Error("failed to read models response", slog.Any("error", err))
-			httpError(ctx, w, http.StatusBadGateway)
+			httpError(ctx, w, http.StatusBadGateway, logger)
 			return
 		}
 
@@ -60,7 +60,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		modelsResp, err := parseJSONObject(body)
 		if err != nil {
 			logger.Error("backend models response is not a JSON object", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 
@@ -79,7 +79,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 			logger.Error("backend is not serving expected model",
 				slog.String("expected", cfg.ServedModelName),
 			)
-			httpError(ctx, w, http.StatusBadGateway)
+			httpError(ctx, w, http.StatusBadGateway, logger)
 			return
 		}
 		logger.Debug("backend model found and validated", slog.String("model", cfg.ServedModelName))
@@ -103,7 +103,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		enrichedBody, err := json.Marshal(modelsResp)
 		if err != nil {
 			logger.Error("failed to marshal enriched models response", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 

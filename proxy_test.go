@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hekmon/httplog/v3"
@@ -164,9 +165,12 @@ type testProxy struct {
 	profiles map[string]ModelProfile
 	// virtualModels is the ordered virtual model list the proxy derives once at startup.
 	virtualModels []string
-	httpCli       *http.Client
-	target        *url.URL
-	backend       *testBackend
+	// modifiedRequests counts the requests this proxy rewrote, as the counter of the
+	// serving proxy does.
+	modifiedRequests *atomic.Int64
+	httpCli          *http.Client
+	target           *url.URL
+	backend          *testBackend
 }
 
 func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
@@ -177,12 +181,13 @@ func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
 	}
 	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 	return &testProxy{
-		cfg:           cfg,
-		profiles:      buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
-		virtualModels: virtualModels,
-		httpCli:       backend.server.Client(),
-		target:        target,
-		backend:       backend,
+		cfg:              cfg,
+		profiles:         buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
+		virtualModels:    virtualModels,
+		modifiedRequests: new(atomic.Int64),
+		httpCli:          backend.server.Client(),
+		target:           target,
+		backend:          backend,
 	}
 }
 
@@ -193,29 +198,30 @@ func newJSONProxy(t *testing.T, cfg Config, status int, body string) *testProxy 
 }
 
 func (p *testProxy) chat() http.HandlerFunc {
-	return transform(p.httpCli, p.target, p.cfg, p.profiles)
+	return chatCompletions(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
 }
 
 func (p *testProxy) responses() http.HandlerFunc {
-	return responses(p.httpCli, p.target, p.cfg, p.profiles)
+	return responses(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
 }
 
 func (p *testProxy) completions() http.HandlerFunc {
-	return legacyCompletions(p.httpCli, p.target, p.cfg, p.profiles)
+	return legacyCompletions(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
 }
 
 func (p *testProxy) tokenize() http.HandlerFunc {
-	return tokenize(p.httpCli, p.target, p.cfg, p.profiles)
+	return tokenize(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
 }
 
 func (p *testProxy) models() http.HandlerFunc {
-	return models(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels)
+	return models(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, testLogger())
 }
 
 // mux returns the proxy routing table exactly as the server installs it.
 func (p *testProxy) mux() *http.ServeMux {
 	httplogger := httplog.New(testLogger(), &httplog.Config{})
-	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, httplogger)
+	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, httplogger,
+		testLogger(), p.modifiedRequests)
 }
 
 // send runs one request through a handler and returns the recorder.

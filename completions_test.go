@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,12 +12,6 @@ import (
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-// TestMain installs the package logger used by the handlers under test.
-func TestMain(m *testing.M) {
-	logger = testLogger()
-	os.Exit(m.Run())
 }
 
 // testLadder mirrors the numbered reasoning effort ladder.

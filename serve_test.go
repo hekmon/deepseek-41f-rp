@@ -39,9 +39,11 @@ func TestServeLifecycle(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var modified atomic.Int64
 	served := make(chan error, 1)
 	go func() {
-		served <- serve(ctx, testLogger(), listener, notify, server, httplog.New(testLogger(), &httplog.Config{}))
+		served <- serve(ctx, testLogger(), listener, notify, server,
+			httplog.New(testLogger(), &httplog.Config{}), &modified)
 	}()
 	if state := next(15*time.Second, "READY"); state != "READY=1" {
 		t.Fatalf("expected READY=1, got %q", state)

@@ -5,109 +5,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strings"
+	"sync/atomic"
 
 	"github.com/hekmon/httplog/v3"
 )
-
-// Virtual model suffixes.
-const (
-	instructSuffix = "instruct"
-	thinkingSuffix = "thinking"
-)
-
-// effortLevel couples a named reasoning effort with the numeric value the backend
-// receives for it.
-type effortLevel struct {
-	Label string
-	Value int
-}
-
-// effortLadder lists the reasoning effort levels in ascending order. The proxy sends the
-// numeric value rather than the label: both supported backends accept these numbers,
-// while each of them resolves the labels differently on its own.
-var effortLadder = []effortLevel{
-	{Label: "minimal", Value: 18},
-	{Label: "low", Value: 27},
-	{Label: "medium", Value: 50},
-	{Label: "high", Value: 61},
-	{Label: "xhigh", Value: 84},
-	{Label: "max", Value: 100},
-}
-
-// defaultEffortLabel is the level applied when a client names the base model and sends no
-// reasoning effort: the midpoint of the ladder.
-const defaultEffortLabel = "medium"
-
-// ladderValue returns the numeric value of a ladder label.
-func ladderValue(label string) (int, bool) {
-	for _, level := range effortLadder {
-		if level.Label == label {
-			return level.Value, true
-		}
-	}
-	return 0, false
-}
-
-// defaultEffortValue returns the numeric effort applied when the client sends none.
-func defaultEffortValue() int {
-	value, _ := ladderValue(defaultEffortLabel)
-	return value
-}
-
-// ModelProfile describes one virtual model.
-type ModelProfile struct {
-	Name string
-	// Off marks a model that never reasons: the proxy sends the off wire value and
-	// overrides whatever effort the client asked for.
-	Off bool
-	// EffortLevel, when non-empty, is the ladder level the model forces on every request.
-	EffortLevel string
-}
-
-// forcedEffortValue returns the numeric effort a fixed thinking model forces.
-func (p ModelProfile) forcedEffortValue() (int, bool) {
-	if p.EffortLevel == "" {
-		return 0, false
-	}
-	return ladderValue(p.EffortLevel)
-}
-
-// virtualModelNames returns the virtual model names in a stable order: the base model
-// always, and with the extended gate the instruct model plus one model per effort level.
-func virtualModelNames(prefix string, gate bool) []string {
-	names := []string{prefix}
-	if !gate {
-		return names
-	}
-	names = append(names, prefix+"-"+instructSuffix)
-	for _, level := range effortLadder {
-		names = append(names, prefix+"-"+thinkingSuffix+"-"+level.Label)
-	}
-	return names
-}
-
-// buildModelProfiles builds the virtual model registry of the given virtual model names,
-// the ordered slice virtualModelNames returns.
-func buildModelProfiles(prefix string, names []string) map[string]ModelProfile {
-	profiles := make(map[string]ModelProfile, len(names))
-	for _, name := range names {
-		profiles[name] = buildModelProfile(prefix, name)
-	}
-	return profiles
-}
-
-// buildModelProfile classifies one virtual model name.
-func buildModelProfile(prefix, name string) ModelProfile {
-	profile := ModelProfile{Name: name}
-	switch {
-	case name == prefix+"-"+instructSuffix:
-		profile.Off = true
-	case strings.HasPrefix(name, prefix+"-"+thinkingSuffix+"-"):
-		profile.EffortLevel = strings.TrimPrefix(name, prefix+"-"+thinkingSuffix+"-")
-	}
-	return profile
-}
 
 // requireVirtualModel returns the virtual model the request names. It answers the client
 // with HTTP 400 and reports false when the model member is missing, is not a JSON string,
@@ -118,29 +19,30 @@ func requireVirtualModel(w http.ResponseWriter, r *http.Request, data map[string
 	modelName, isString := data["model"].(string)
 	if !isString {
 		logger.Error("missing or invalid model in request body")
-		httpError(ctx, w, http.StatusBadRequest)
+		httpError(ctx, w, http.StatusBadRequest, logger)
 		return ModelProfile{}, false
 	}
 	profile, valid := profiles[modelName]
 	if !valid {
 		logger.Error("unsupported model", slog.String("model", modelName))
-		httpError(ctx, w, http.StatusBadRequest)
+		httpError(ctx, w, http.StatusBadRequest, logger)
 		return ModelProfile{}, false
 	}
 	return profile, true
 }
 
-// transform handles POST /v1/chat/completions: it swaps the virtual model name for the
-// served one and writes the effort, sampling and reasoning members the virtual model
+// chatCompletions handles POST /v1/chat/completions: it swaps the virtual model name for
+// the served one and writes the effort, sampling and reasoning members the virtual model
 // calls for.
-func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+func chatCompletions(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	logger *slog.Logger, modifiedRequests *atomic.Int64) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
 		data, statusCode := readJSONObject(w, r, logger)
 		if statusCode != 0 {
-			httpError(ctx, w, statusCode)
+			httpError(ctx, w, statusCode, logger)
 			return
 		}
 		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
@@ -149,12 +51,12 @@ func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		}
 		if err := validateChatTemplateKwargs(data); err != nil {
 			logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
+			httpError(ctx, w, http.StatusBadRequest, logger)
 			return
 		}
 		if err := applyChatEffort(data, profile, offWireValue); err != nil {
 			logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
+			httpError(ctx, w, http.StatusBadRequest, logger)
 			return
 		}
 		applySamplingDefaults(data, cfg.EnforceSamplingParams, logger)
@@ -170,7 +72,7 @@ func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal request body", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
@@ -192,14 +94,15 @@ func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 // one and writes the effort and sampling members the virtual model calls for. Responses
 // carry their reasoning effort in the reasoning object, which is the only effort member
 // the backend of this endpoint honours.
-func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	logger *slog.Logger, modifiedRequests *atomic.Int64) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
 		data, statusCode := readJSONObject(w, r, logger)
 		if statusCode != 0 {
-			httpError(ctx, w, statusCode)
+			httpError(ctx, w, statusCode, logger)
 			return
 		}
 		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
@@ -208,12 +111,12 @@ func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		}
 		if err := validateChatTemplateKwargs(data); err != nil {
 			logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
+			httpError(ctx, w, http.StatusBadRequest, logger)
 			return
 		}
 		if err := applyResponsesEffort(data, profile, offWireValue); err != nil {
 			logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusBadRequest)
+			httpError(ctx, w, http.StatusBadRequest, logger)
 			return
 		}
 		applySamplingDefaults(data, cfg.EnforceSamplingParams, logger)
@@ -227,7 +130,7 @@ func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal request body", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
@@ -248,13 +151,14 @@ func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 // legacyCompletions handles POST /v1/completions. Raw prompt completions apply no chat
 // template and have no reasoning channel, so the proxy only validates the virtual model
 // name, swaps it for the served one, and fixes the model name in the response.
-func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	logger *slog.Logger, modifiedRequests *atomic.Int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
 		data, statusCode := readJSONObject(w, r, logger)
 		if statusCode != 0 {
-			httpError(ctx, w, statusCode)
+			httpError(ctx, w, statusCode, logger)
 			return
 		}
 		profile, ok := requireVirtualModel(w, r, data, profiles, logger)
@@ -271,7 +175,7 @@ func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profil
 		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal request body", slog.Any("error", err))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))

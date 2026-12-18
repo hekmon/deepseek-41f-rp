@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,8 +221,11 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 				request["reasoning_effort"] = tt.effort
 			}
 
-			chatTokens := integrationChatPromptTokens(t, transform(client, target, cfg, profiles), request)
-			tokenizeTokens := integrationTokenizeCount(t, tokenize(client, target, cfg, profiles), request)
+			modified := new(atomic.Int64)
+			chatTokens := integrationChatPromptTokens(t,
+				chatCompletions(client, target, cfg, profiles, testLogger(), modified), request)
+			tokenizeTokens := integrationTokenizeCount(t,
+				tokenize(client, target, cfg, profiles, testLogger(), modified), request)
 			if chatTokens != tokenizeTokens {
 				t.Errorf("count mismatch: chat prompt_tokens=%d, tokenize count=%d", chatTokens, tokenizeTokens)
 			}
@@ -241,11 +245,12 @@ func TestIntegrationTokenizePromptModeIsForwardedAsIs(t *testing.T) {
 		"model":  cfg.VirtualModelPrefix,
 		"prompt": "raw prompt tokenization must not apply the chat template",
 	}
-	proxyCount := integrationTokenizeCount(t, tokenize(client, target, cfg, profiles), request)
+	proxyCount := integrationTokenizeCount(t,
+		tokenize(client, target, cfg, profiles, testLogger(), new(atomic.Int64)), request)
 
 	// Same request straight to the backend, with the served model name.
 	directRequest := map[string]any{"model": servedModel, "prompt": request["prompt"]}
-	directCount := integrationTokenizeCount(t, passthrough(client, target), directRequest)
+	directCount := integrationTokenizeCount(t, passthrough(client, target, testLogger()), directRequest)
 
 	if proxyCount != directCount {
 		t.Errorf("prompt-mode count changed by the proxy: proxy=%d backend=%d", proxyCount, directCount)

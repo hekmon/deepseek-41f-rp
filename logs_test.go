@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,6 +118,96 @@ func TestLogsOutsideJournal(t *testing.T) {
 	if got := readLogs(t, hand); !strings.HasPrefix(got, "time=") || !strings.Contains(got, " level=WARN msg=warning\n") {
 		t.Errorf("expected a text line with its time and level without JOURNAL_STREAM, got %q", got)
 	}
+}
+
+// TestCompleteBodyDump guards the body dumps of the COMPLETE log level: the request and response
+// bodies up to maxLoggedBodyBytes are logged, a larger body is skipped with its size while the
+// request is served as usual, and no body reaches the logs at a lower level.
+func TestCompleteBodyDump(t *testing.T) {
+	// The markers carry no quote nor newline, so they survive the quoting of a text line.
+	const (
+		requestMarker  = "a prompt only the dump may show"
+		responseMarker = "a response only the dump may show"
+	)
+	// dump serves one POST through the request logger of the proxy at level, and returns the logs
+	// it wrote, the status the client got and the length of the request body the handler read.
+	dump := func(t *testing.T, level slog.Level, requestBody, responseBody string) (string, int, int) {
+		t.Helper()
+		logs, _ := logFile(t)
+		read := 0
+		handler := newHTTPLogger(slog.New(newLogHandler(logs, level))).LogFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("the handler could not read the request body: %v", err)
+				}
+				read = len(body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, responseBody)
+			})
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(requestBody)))
+		return readLogs(t, logs), rec.Code, read
+	}
+	smallRequest := `{"model":"deepseek41f","messages":[{"role":"user","content":"` + requestMarker + `"}]}`
+	smallResponse := `{"id":"cmpl-1","content":"` + responseMarker + `"}`
+	// a body one byte over the cap, the marker at its head
+	largeRequest := `{"prompt":"` + requestMarker + `"` + strings.Repeat(" ", maxLoggedBodyBytes) + `}`
+	largeResponse := `{"content":"` + responseMarker + `"` + strings.Repeat(" ", maxLoggedBodyBytes) + `}`
+
+	t.Run("the bodies are dumped at COMPLETE", func(t *testing.T) {
+		logs, status, read := dump(t, COMPLETE, smallRequest, smallResponse)
+		if status != http.StatusOK {
+			t.Errorf("expected the request served, got status %d", status)
+		}
+		if read != len(smallRequest) {
+			t.Errorf("expected the handler to read the whole request, read %d of %d bytes", read, len(smallRequest))
+		}
+		for _, want := range []string{
+			"msg=\"HTTP request body\"", requestMarker,
+			"msg=\"HTTP response\"", responseMarker,
+		} {
+			if !strings.Contains(logs, want) {
+				t.Errorf("expected %q in the logs, got:\n%s", want, logs)
+			}
+		}
+	})
+
+	t.Run("a body over the cap is skipped, not dumped", func(t *testing.T) {
+		logs, status, read := dump(t, COMPLETE, largeRequest, largeResponse)
+		if status != http.StatusOK {
+			t.Errorf("expected the request served, got status %d", status)
+		}
+		if read != len(largeRequest) {
+			t.Errorf("expected the handler to read the whole request, read %d of %d bytes", read, len(largeRequest))
+		}
+		skipped := fmt.Sprintf("body exceeds max debug size of %d", maxLoggedBodyBytes)
+		if got := strings.Count(logs, skipped); got != 2 {
+			t.Errorf("expected the request and the response both skipped past the cap, got %d lines:\n%s", got, logs)
+		}
+		for _, unwanted := range []string{requestMarker, responseMarker} {
+			if strings.Contains(logs, unwanted) {
+				t.Errorf("expected %q left out of the logs, got:\n%s", unwanted, logs)
+			}
+		}
+	})
+
+	t.Run("the bodies stay out of the logs below COMPLETE", func(t *testing.T) {
+		logs, status, read := dump(t, slog.LevelDebug, smallRequest, smallResponse)
+		if status != http.StatusOK || read != len(smallRequest) {
+			t.Errorf("expected the request served, got status %d and %d bytes read", status, read)
+		}
+		if !strings.Contains(logs, "msg=\"HTTP request handled\"") {
+			t.Errorf("expected the request still logged, got:\n%s", logs)
+		}
+		for _, unwanted := range []string{requestMarker, responseMarker} {
+			if strings.Contains(logs, unwanted) {
+				t.Errorf("expected %q left out of the logs, got:\n%s", unwanted, logs)
+			}
+		}
+	})
 }
 
 // TestErrorLog guards that what net/http logs goes through the logs of the proxy, at error level,

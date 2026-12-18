@@ -14,7 +14,7 @@ Chat Completions, Responses, Completions, Tokenize and Models.
 
 ## Installation
 
-Requirements: Go 1.24.2 or later.
+Requirements: Go 1.26 or later.
 
 ```bash
 go build -o deepseek-41f-rp .
@@ -217,13 +217,13 @@ thinking = message.reasoning_content or message.reasoning
 
 | Level | Description |
 |-------|-------------|
-| `COMPLETE` | Most verbose - includes full HTTP request/response dumps |
+| `COMPLETE` | Most verbose - includes the HTTP request and response bodies, up to 64 KiB each |
 | `DEBUG` | Debug information including parameter application details |
 | `INFO` | General operational information |
 | `WARN` | Warning messages |
 | `ERROR` | Error messages only |
 
-⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). The `COMPLETE` log level will expose all this data in plaintext. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
+⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). The `COMPLETE` log level dumps the request and response bodies in plaintext, up to 64 KiB each; a body over that cap is not logged, only its size is. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
 
 ## systemd Integration
 

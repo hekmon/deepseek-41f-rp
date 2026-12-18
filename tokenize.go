@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 
 	"github.com/hekmon/httplog/v3"
 )
@@ -14,14 +15,15 @@ import (
 // messages array receives the same transforms as a chat request — model swap, effort
 // fields and reasoning mirror — so its count matches the chat prompt. Every other shape
 // only receives the served model name.
-func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile) http.HandlerFunc {
+func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+	logger *slog.Logger, modifiedRequests *atomic.Int64) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
 		data, statusCode := readJSONObject(w, r, logger)
 		if statusCode != 0 {
-			httpError(ctx, w, statusCode)
+			httpError(ctx, w, statusCode, logger)
 			return
 		}
 
@@ -32,7 +34,7 @@ func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[st
 			var isString bool
 			if modelName, isString = rawModel.(string); !isString {
 				logger.Error("tokenize request received with a non-string model name")
-				httpError(ctx, w, http.StatusBadRequest)
+				httpError(ctx, w, http.StatusBadRequest, logger)
 				return
 			}
 		}
@@ -49,18 +51,18 @@ func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[st
 					slog.String("requested_model", modelName),
 					slog.String("served_model", cfg.ServedModelName),
 				)
-				httpError(ctx, w, http.StatusBadRequest)
+				httpError(ctx, w, http.StatusBadRequest, logger)
 				return
 			}
 			if isMessagesForm(data) {
 				if err := validateChatTemplateKwargs(data); err != nil {
 					logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-					httpError(ctx, w, http.StatusBadRequest)
+					httpError(ctx, w, http.StatusBadRequest, logger)
 					return
 				}
 				if err := applyChatEffort(data, profile, offWireValue); err != nil {
 					logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
-					httpError(ctx, w, http.StatusBadRequest)
+					httpError(ctx, w, http.StatusBadRequest, logger)
 					return
 				}
 				mirrorRequestReasoning(data["messages"])
@@ -75,7 +77,7 @@ func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[st
 		requestBody, err := json.Marshal(data)
 		if err != nil {
 			logger.Error("failed to marshal modified request body", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 		logger.Debug("rewritten request body", slog.String("body", string(requestBody)))
@@ -90,7 +92,7 @@ func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[st
 		responseBody, err := io.ReadAll(outResp.Body)
 		if err != nil {
 			logger.Error("failed to read response body", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusInternalServerError)
+			httpError(ctx, w, http.StatusInternalServerError, logger)
 			return
 		}
 		relayBody(w, outResp, responseBody, logger)

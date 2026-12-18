@@ -21,37 +21,51 @@ import (
 
 const (
 	stopTimeout = 3 * time.Minute
+	// maxLoggedBodyBytes is the largest request or response body the COMPLETE log level dumps:
+	// a larger body is not logged, only its size is, and the request is served as usual.
+	maxLoggedBodyBytes = 64 * 1024
 )
 
 var (
-	logger           *slog.Logger
-	modifiedRequests atomic.Int64
 	// statusInterval is how often the proxy renders its status for systemd, which it sends only
 	// when it changed. A variable for tests.
 	statusInterval = 10 * time.Second
 )
 
+// newHTTPLogger returns the request logger of the proxy: the middleware of the router, which logs
+// every request with the request ID its handlers read, and dumps the request and response bodies
+// at the COMPLETE log level up to maxLoggedBodyBytes.
+func newHTTPLogger(logger *slog.Logger) *httplog.Logger {
+	return httplog.New(logger, &httplog.Config{
+		RequestDumpLogLevel:  COMPLETE,
+		ResponseDumpLogLevel: COMPLETE,
+		BodyMaxRead:          maxLoggedBodyBytes,
+	})
+}
+
 // newServeMux builds the routing table of the proxy, serving the given ordered virtual
-// model names.
+// model names. The handlers log through logger and count the requests they rewrote in
+// modifiedRequests.
 func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	virtualModels []string, httplogger *httplog.Logger) *http.ServeMux {
+	virtualModels []string, httplogger *httplog.Logger, logger *slog.Logger,
+	modifiedRequests *atomic.Int64) *http.ServeMux {
 	mux := http.NewServeMux()
 	// Explicit handlers for POST paths that need transformation
 	mux.HandleFunc("POST /tokenize", httplogger.LogFunc(
-		tokenize(httpCli, target, cfg, profiles),
+		tokenize(httpCli, target, cfg, profiles, logger, modifiedRequests),
 	))
 	mux.HandleFunc("POST /v1/responses", httplogger.LogFunc(
-		responses(httpCli, target, cfg, profiles),
+		responses(httpCli, target, cfg, profiles, logger, modifiedRequests),
 	))
 	mux.HandleFunc("POST /v1/chat/completions", httplogger.LogFunc(
-		transform(httpCli, target, cfg, profiles),
+		chatCompletions(httpCli, target, cfg, profiles, logger, modifiedRequests),
 	))
 	mux.HandleFunc("POST /v1/completions", httplogger.LogFunc(
-		legacyCompletions(httpCli, target, cfg, profiles),
+		legacyCompletions(httpCli, target, cfg, profiles, logger, modifiedRequests),
 	))
 	// Models endpoint handler (enriches backend models with virtual model names)
 	mux.HandleFunc("GET /v1/models", httplogger.LogFunc(
-		models(httpCli, target, cfg, profiles, virtualModels),
+		models(httpCli, target, cfg, profiles, virtualModels, logger),
 	))
 	// Health check endpoint (not logged)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +74,7 @@ func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map
 		_, _ = w.Write([]byte(`{"status":"healthy"}`))
 	})
 	// Catch-all for all other paths (passthrough)
-	mux.HandleFunc("/", httplogger.LogFunc(passthrough(httpCli, target)))
+	mux.HandleFunc("/", httplogger.LogFunc(passthrough(httpCli, target, logger)))
 	return mux
 }
 
@@ -106,10 +120,11 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
-	logger = slog.New(newLogHandler(logs, logLevel))
+	logger := slog.New(newLogHandler(logs, logLevel))
 	// Warn if COMPLETE log level is enabled
 	if cfg.LogLevel == COMPLETE_LEVEL {
-		logger.Warn("COMPLETE log level enabled - full request/response bodies will be logged, including potentially sensitive data",
+		logger.Warn(fmt.Sprintf("COMPLETE log level enabled - request and response bodies up to %d KiB will be logged, including potentially sensitive data",
+			maxLoggedBodyBytes/1024),
 			slog.String("log_level", cfg.LogLevel),
 		)
 	}
@@ -119,10 +134,9 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	}
 
 	// Define HTTP handlers and middleware
-	httplogger := httplog.New(logger, &httplog.Config{
-		RequestDumpLogLevel:  COMPLETE,
-		ResponseDumpLogLevel: COMPLETE,
-	})
+	httplogger := newHTTPLogger(logger)
+	// The counter of the requests this proxy rewrote, which its status line reports
+	var modifiedRequests atomic.Int64
 	// Create pooled HTTP client for forwarding requests
 	httpClient, err := newHTTPClient()
 	if err != nil {
@@ -131,8 +145,9 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
 	// Client disconnect cancels the request context, which propagates to the upstream.
 	server := &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
-		Handler: newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger),
+		Addr: fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
+		Handler: newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger,
+			logger, &modifiedRequests),
 		// net/http would otherwise print its errors through the log package, outside the logs
 		ErrorLog: log.New(&errorLog{logger: logger}, "", 0),
 	}
@@ -156,7 +171,7 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	return serve(ctx, logger, listener, notifier, server, httplogger)
+	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests)
 }
 
 // serve serves the proxy on listener until ctx is done. It returns early if serving fails, the
@@ -166,7 +181,7 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 // listener is closed at once, and Shutdown gets stopTimeout to let the requests under way end
 // before the remaining connections are cut.
 func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, notifier notifier, server *http.Server,
-	httplogger *httplog.Logger) error {
+	httplogger *httplog.Logger, modifiedRequests *atomic.Int64) error {
 	served := make(chan error, 1)
 	go func() {
 		served <- server.Serve(listener)

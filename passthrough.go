@@ -12,7 +12,7 @@ import (
 // passthrough handles every path the proxy does not serve itself: it forwards the request to
 // the backend's address with its method, query string, body and end-to-end headers as they
 // come (hop-by-hop headers removed), then relays the backend's status, headers and body.
-func passthrough(httpCli *http.Client, target *url.URL) http.HandlerFunc {
+func passthrough(httpCli *http.Client, target *url.URL, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Prepare
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
@@ -26,7 +26,7 @@ func passthrough(httpCli *http.Client, target *url.URL) http.HandlerFunc {
 		outResp, err := httpCli.Do(outreq)
 		if err != nil {
 			logger.Error("failed to send upstream request", slog.Any("error", err))
-			httpError(ctx, w, transportErrorStatus(err))
+			httpError(ctx, w, transportErrorStatus(err), logger)
 			return
 		}
 		defer func() { _ = outResp.Body.Close() }()

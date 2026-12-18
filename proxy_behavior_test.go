@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hekmon/httplog/v3"
@@ -94,11 +95,12 @@ func newClientProxy(t *testing.T, cfg Config, client *http.Client, rawTarget str
 	}
 	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 	return &testProxy{
-		cfg:           cfg,
-		profiles:      buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
-		virtualModels: virtualModels,
-		httpCli:       client,
-		target:        target,
+		cfg:              cfg,
+		profiles:         buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
+		virtualModels:    virtualModels,
+		modifiedRequests: new(atomic.Int64),
+		httpCli:          client,
+		target:           target,
 	}
 }
 

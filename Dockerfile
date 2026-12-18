@@ -1,5 +1,5 @@
 ARG go_build_image=golang
-ARG go_build_tag=1.24-bookworm
+ARG go_build_tag=1.26-bookworm
 
 ARG app_image=debian
 ARG app_tag=bookworm-slim
