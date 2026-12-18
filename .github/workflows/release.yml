@@ -4,8 +4,10 @@ name: release
 
 on:
   push:
-    # a version and nothing else: a tag such as vtest opens no draft
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    # a semver version, optionally with a -suffix (v1.2.3-rc.1): a tag such as vtest opens no draft
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   # By hand: the zips are built and kept with the run, without a release. What a change to
   # this file is tried with, a tag being spent otherwise.
   workflow_dispatch:

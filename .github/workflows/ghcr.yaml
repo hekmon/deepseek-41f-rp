@@ -3,11 +3,12 @@ name: CI
 on:
   push:
     branches: [main, master]
-    # A version and nothing else, the same pattern the release workflow triggers on: a tag such
-    # as vtest or v1.2 opens no run here, so it can neither build nor push an image, nor move
-    # :latest onto it.
+    # A semver version, optionally with a -suffix (v1.2.3-rc.1), the same patterns the release
+    # workflow triggers on: a tag such as vtest or v1.2 opens no run here, so it can neither build
+    # nor push an image, nor move :latest onto it.
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
   pull_request:
 
 permissions:

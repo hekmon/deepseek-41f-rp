@@ -14,7 +14,7 @@ Chat Completions, Responses, Completions, Tokenize and Models.
 
 ## Installation
 
-Requirements: Go 1.26 or later. That is the minimum the module declares in [`go.mod`](go.mod), and the toolchain the container image compiles with ([`Dockerfile`](Dockerfile)). The binaries of a `vX.Y.Z` release are built with the latest patch of the Go 1.27 line instead (`GO_LINE` in the release workflow, fetched with `check-latest`), so a published release carries a standard library Go still maintains rather than the oldest one the module builds with.
+Requirements: Go 1.26 or later. That is the minimum the module declares in [`go.mod`](go.mod), and the toolchain the container image compiles with ([`Dockerfile`](Dockerfile)). The binaries of a `vX.Y.Z` (or `-suffix` pre-release) tag are built with the latest patch of the Go 1.27 line instead (`GO_LINE` in the release workflow, fetched with `check-latest`), so a published release carries a standard library Go still maintains rather than the oldest one the module builds with.
 
 ```bash
 go build -o deepseek-41f-rp .
@@ -24,7 +24,7 @@ go build -o deepseek-41f-rp .
 
 The [`Dockerfile`](Dockerfile) builds a container image holding the binary, the `ca-certificates` a `https` target needs, the `curl` its `HEALTHCHECK` probes with, and an unprivileged `deepseek41frp` user it runs as. The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables, the proxy reading no file ([Configuration](#configuration)).
 
-The CI workflow builds the image on every pushed tag that is a version and nothing else — the strict `vX.Y.Z` pattern the release workflow uses, so a tag such as `vtest` or `v1.2` triggers no run at all, builds nothing and moves no `:latest` — and pushes it to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>` and as `:latest`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository.
+The CI workflow builds the image on every pushed tag that is a semver version — `vX.Y.Z` or a pre-release such as `vX.Y.Z-rc.1`, the same patterns the release workflow uses; a tag such as `vtest` or `v1.2` triggers no run at all, builds nothing and moves no `:latest` — and pushes it to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>` and as `:latest`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository.
 
 ```bash
 docker run -d --name deepseek-41f-rp \
@@ -287,7 +287,7 @@ The unit and its configuration live in [`contrib/systemd/`](contrib/systemd):
 - **`contrib/systemd/deepseek-41f-rp.service`** - a `Type=notify` unit with `TimeoutStopSec=180` covering the drain, journald output, and the hardening a stateless Go daemon can take (`ProtectSystem=strict`, `PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, an empty capability bounding set, and more). It runs as a transient `DynamicUser`: systemd creates an unprivileged user for the service and removes it when the service stops, so no account is created on the host and nothing runs as root. The proxy writes nothing to disk, so the unit declares no state, log or runtime directory. The optional `MemoryHigh` and `MemoryMax` caps are there commented out, inactive: `MemoryHigh` throttles the service at the limit while it keeps serving, `MemoryMax` is a hard limit past which the kernel OOM-kills it.
 - **`contrib/systemd/deepseek-41f-rp.env`** - the example configuration for `/etc/deepseek-41f-rp.env`: it sets the backend (`DEEPSEEK41F_RP_TARGET`) and the model the backend serves (`DEEPSEEK41F_RP_SERVED_MODEL_NAME`), and lists every other `DEEPSEEK41F_RP_*` setting commented out with its default. The file carries no secrets: the proxy forwards your client's own `Authorization` header upstream.
 
-Both files are also shipped in the release zip of a `vX.Y.Z` tag: each `deepseek-41f-rp_<version>_linux_<arch>.zip` holds the binary and both files under `contrib/systemd/`, at the same relative paths as in the repository, so they install straight from a download without a checkout of the source.
+Both files are also shipped in the release zip of a semver tag (`vX.Y.Z` or a `-suffix` pre-release): each `deepseek-41f-rp_<version>_linux_<arch>.zip` holds the binary and both files under `contrib/systemd/`, at the same relative paths as in the repository, so they install straight from a download without a checkout of the source.
 
 Build the binary, then install the binary, the unit and the environment file, adjust the backend and model in `/etc/deepseek-41f-rp.env`, and start the service:
 
