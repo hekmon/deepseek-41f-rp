@@ -43,7 +43,9 @@ Run it with `--help` (or `-h`) to list the options, and with `--version` (or `-v
 
 ## Configuration
 
-Configure the proxy with command-line flags or environment variables. A set environment variable always wins over the flag value: `--served-model` reads `DEEPSEEK41F_RP_SERVED_MODEL_NAME`, every other flag reads `DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>`. An environment variable set to the empty string overrides a string flag with the empty string, while an empty or unparseable value for an integer or boolean flag stops the proxy at startup.
+Configure the proxy with command-line flags or environment variables. Each flag reads one environment variable — `--served-model` reads `DEEPSEEK41F_RP_SERVED_MODEL_NAME`, every other flag reads `DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>` — and a variable that exists supplies the default of its flag: leave the flag out and the variable's value is used, give the flag and its value wins, even when the variable holds something else, holds nothing, or holds what the flag's type cannot read. `--help` shows those values: with a variable set, the help prints it as its flag's default in place of the compiled default listed in the table below.
+
+A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP_TARGET=""` with no `--target` leaves the target empty, which the proxy refuses to start with. An integer or boolean variable that exists and is empty or unparseable stops the proxy at startup, while an explicit flag is read without the variable ever being parsed.
 
 | Flag | Environment Variable | Default | Description |
 |------|---------------------|---------|-------------|

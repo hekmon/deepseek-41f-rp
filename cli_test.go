@@ -10,9 +10,35 @@ import (
 	"github.com/hekmon/deepseek-41f-rp/internal/version"
 )
 
+// helpOf returns the help the command line prints for an environment, under the given help
+// spelling. The command line answers the help and returns.
+func helpOf(t *testing.T, arg string, getenv func(string) (string, bool)) string {
+	t.Helper()
+	cmd := command(io.Discard, getenv)
+	var out bytes.Buffer
+	cmd.Writer = &out
+	if err := cmd.Run(context.Background(), []string{"deepseek-41f-rp", arg}); err != nil {
+		t.Fatalf("Run(%q): %v", arg, err)
+	}
+	return out.String()
+}
+
+// helpFlagLine returns the line of a generated help that describes the flag named name.
+func helpFlagLine(t *testing.T, help, name string) string {
+	t.Helper()
+	for _, line := range strings.Split(help, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "--"+name {
+			return line
+		}
+	}
+	t.Fatalf("the help has no line for --%s:\n%s", name, help)
+	return ""
+}
+
 // TestCommand guards the command line of the proxy: --help and --version are answered without
-// running the proxy nor reading a configuration, the flags keep working under both spellings, and
-// a flag given twice is refused rather than the last value silently winning.
+// running the proxy nor loading a configuration, the help shows the values the environment
+// variables give the flags, the flags keep working under both spellings, and a flag given twice
+// is refused rather than the last value silently winning.
 func TestCommand(t *testing.T) {
 	t.Run("the version is told", func(t *testing.T) {
 		for _, arg := range []string{"--version", "-v"} {
@@ -31,12 +57,10 @@ func TestCommand(t *testing.T) {
 	})
 
 	t.Run("the version starts nothing", func(t *testing.T) {
-		// an Action that ran would read the environment, then fail on the missing served model,
-		// which --version answers without
-		cmd := command(io.Discard, func(name string) (string, bool) {
-			t.Errorf("the environment was read (%s) for the version", name)
-			return "", false
-		})
+		// building the command reads the environment for the defaults the help shows; an
+		// Action that ran would fail on the missing served model instead of answering, which
+		// --version does without one
+		cmd := command(io.Discard, noEnv)
 		cmd.Writer = io.Discard
 		if err := cmd.Run(context.Background(), []string{"deepseek-41f-rp", "--version"}); err != nil {
 			t.Errorf("Run(--version): %v", err)
@@ -68,6 +92,63 @@ func TestCommand(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("the help shows the environment values as the defaults", func(t *testing.T) {
+		// A variable that exists is the default its flag shows, the empty string shown
+		// quoted, while the variables that do not exist leave the compiled defaults alone.
+		env := envLookup(map[string]string{
+			"DEEPSEEK41F_RP_LISTEN":                 "127.0.0.1",
+			"DEEPSEEK41F_RP_PORT":                   "9101",
+			"DEEPSEEK41F_RP_LOGLEVEL":               "",
+			"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "true",
+		})
+		for _, arg := range []string{"--help", "-h"} {
+			t.Run(arg, func(t *testing.T) {
+				help := helpOf(t, arg, env)
+				for _, want := range []struct{ flag, defaultText string }{
+					{"listen", "(default: 127.0.0.1)"},
+					{"port", "(default: 9101)"},
+					{"loglevel", `(default: "")`},
+					{"enable-extended-models", "(default: true)"},
+					// the variables that do not exist leave the compiled defaults
+					{"target", `(default: "http://127.0.0.1:8000")`},
+					{"virtual-model-prefix", `(default: "deepseek41f")`},
+				} {
+					if line := helpFlagLine(t, help, want.flag); !strings.Contains(line, want.defaultText) {
+						t.Errorf("--%s: want %q in the help line, got %q", want.flag, want.defaultText, line)
+					}
+				}
+				// --served-model has no compiled default, and neither boolean flag without a
+				// variable shows one either
+				for _, flag := range []string{"served-model", "enforce-sampling-params", "chat-reasoning-effort"} {
+					if line := helpFlagLine(t, help, flag); strings.Contains(line, "(default") {
+						t.Errorf("--%s: want no default in the help line, got %q", flag, line)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("the help shows a malformed environment value verbatim", func(t *testing.T) {
+		// The help prints what the variables hold without reading them as their flag's type:
+		// an integer or boolean value the flag cannot parse is shown as it stands, and the
+		// help is still answered rather than refused.
+		env := envLookup(map[string]string{
+			"DEEPSEEK41F_RP_PORT":                    "http",
+			"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "maybe",
+			"DEEPSEEK41F_RP_SERVED_MODEL_NAME":       "deepseek-ai/DeepSeek-V4.1-Flash",
+		})
+		help := helpOf(t, "--help", env)
+		for _, want := range []struct{ flag, defaultText string }{
+			{"port", "(default: http)"},
+			{"enforce-sampling-params", "(default: maybe)"},
+			{"served-model", "(default: deepseek-ai/DeepSeek-V4.1-Flash)"},
+		} {
+			if line := helpFlagLine(t, help, want.flag); !strings.Contains(line, want.defaultText) {
+				t.Errorf("--%s: want %q in the help line, got %q", want.flag, want.defaultText, line)
+			}
 		}
 	})
 

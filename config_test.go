@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -89,119 +90,264 @@ func TestConfigLoad(t *testing.T) {
 		}
 	})
 
-	// Every flag has an environment variable: -served-model reads
+	// Every flag has an environment variable: --served-model reads
 	// DEEPSEEK41F_RP_SERVED_MODEL_NAME, every other flag DEEPSEEK41F_RP_<UPPER_SNAKE_FLAG>.
-	// A set variable wins over the flag value.
-	envOverrides := []struct {
-		name  string
-		env   map[string]string
-		args  []string
-		check func(t *testing.T, cfg Config)
+	// A variable that exists is the default of the flag it is named after: the flag left out
+	// of the command line takes its value, and the flag given on the command line keeps its
+	// own value, whatever the variable holds.
+	//
+	// Each entry spells the flag both ways: left out with the variable as its default, and
+	// given on the command line, its value the compiled default or --flag=false included.
+	envDefaults := []struct {
+		name string
+		env  map[string]string
+		read func(Config) string
+		// fromEnv is what the flag reads when it is left out: the variable's value
+		fromEnv string
+		// spellings are command lines that give the flag a value of its own, and what the
+		// flag reads with them
+		spellings []struct {
+			name string
+			args []string
+			want string
+		}
 	}{
 		{
-			name: "served model",
-			env:  map[string]string{"DEEPSEEK41F_RP_SERVED_MODEL_NAME": "from-env"},
-			args: []string{"-served-model", servedModel},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.ServedModelName != "from-env" {
-					t.Errorf("served-model: want from-env, got %q", cfg.ServedModelName)
-				}
+			name:    "served model",
+			env:     map[string]string{"DEEPSEEK41F_RP_SERVED_MODEL_NAME": "from-env"},
+			read:    func(c Config) string { return c.ServedModelName },
+			fromEnv: "from-env",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--served-model", servedModel}, servedModel},
 			},
 		},
 		{
-			name: "listen",
-			env:  map[string]string{"DEEPSEEK41F_RP_LISTEN": "127.0.0.1"},
-			args: []string{"-served-model", servedModel, "-listen", "10.0.0.1"},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.Listen != "127.0.0.1" {
-					t.Errorf("listen: want 127.0.0.1, got %q", cfg.Listen)
-				}
+			name:    "listen",
+			env:     map[string]string{"DEEPSEEK41F_RP_LISTEN": "127.0.0.1"},
+			read:    func(c Config) string { return c.Listen },
+			fromEnv: "127.0.0.1",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--listen", "10.0.0.1"}, "10.0.0.1"},
+				{"its compiled default", []string{"--listen", "0.0.0.0"}, "0.0.0.0"},
 			},
 		},
 		{
-			name: "port",
-			env:  map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
-			args: []string{"-served-model", servedModel, "-port", "9001"},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.Port != 9999 {
-					t.Errorf("port: want 9999, got %d", cfg.Port)
-				}
+			name:    "port",
+			env:     map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
+			read:    func(c Config) string { return strconv.Itoa(c.Port) },
+			fromEnv: "9999",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--port", "9001"}, "9001"},
+				{"its compiled default", []string{"--port", "9000"}, "9000"},
 			},
 		},
 		{
-			name: "target",
-			env:  map[string]string{"DEEPSEEK41F_RP_TARGET": "http://from-env.test:8000"},
-			args: []string{"-served-model", servedModel, "-target", "http://flag.test:8000"},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.Target != "http://from-env.test:8000" {
-					t.Errorf("target: want http://from-env.test:8000, got %q", cfg.Target)
-				}
+			name:    "target",
+			env:     map[string]string{"DEEPSEEK41F_RP_TARGET": "http://from-env.test:8000"},
+			read:    func(c Config) string { return c.Target },
+			fromEnv: "http://from-env.test:8000",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--target", "http://flag.test:8000"}, "http://flag.test:8000"},
+				{"its compiled default", []string{"--target", "http://127.0.0.1:8000"}, "http://127.0.0.1:8000"},
 			},
 		},
 		{
-			name: "loglevel",
-			env:  map[string]string{"DEEPSEEK41F_RP_LOGLEVEL": "WARN"},
-			args: []string{"-served-model", servedModel, "-loglevel", "DEBUG"},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.LogLevel != "WARN" {
-					t.Errorf("loglevel: want WARN, got %q", cfg.LogLevel)
-				}
+			name:    "loglevel",
+			env:     map[string]string{"DEEPSEEK41F_RP_LOGLEVEL": "WARN"},
+			read:    func(c Config) string { return c.LogLevel },
+			fromEnv: "WARN",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--loglevel", "DEBUG"}, "DEBUG"},
+				{"its compiled default", []string{"--loglevel", "INFO"}, "INFO"},
 			},
 		},
 		{
-			name: "virtual model prefix",
-			env:  map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": "from-env"},
-			args: []string{"-served-model", servedModel, "-virtual-model-prefix", "from-flag"},
-			check: func(t *testing.T, cfg Config) {
-				if cfg.VirtualModelPrefix != "from-env" {
-					t.Errorf("virtual-model-prefix: want from-env, got %q", cfg.VirtualModelPrefix)
-				}
+			name:    "virtual model prefix",
+			env:     map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": "from-env"},
+			read:    func(c Config) string { return c.VirtualModelPrefix },
+			fromEnv: "from-env",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"another value", []string{"--virtual-model-prefix", "from-flag"}, "from-flag"},
+				{"its compiled default", []string{"--virtual-model-prefix", "deepseek41f"}, "deepseek41f"},
 			},
 		},
 		{
-			name: "enable extended models",
-			env:  map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "true"},
-			args: []string{"-served-model", servedModel},
-			check: func(t *testing.T, cfg Config) {
-				if !cfg.EnableExtendedModels {
-					t.Error("enable-extended-models: want true, got false")
-				}
+			name:    "enable extended models",
+			env:     map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "true"},
+			read:    func(c Config) string { return strconv.FormatBool(c.EnableExtendedModels) },
+			fromEnv: "true",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"its compiled default, spelled out", []string{"--enable-extended-models=false"}, "false"},
 			},
 		},
 		{
-			name: "enforce sampling params",
-			env:  map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "true"},
-			args: []string{"-served-model", servedModel, "-enforce-sampling-params=false"},
-			check: func(t *testing.T, cfg Config) {
-				if !cfg.EnforceSamplingParams {
-					t.Error("enforce-sampling-params: want true, got false")
-				}
+			name:    "enforce sampling params",
+			env:     map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "false"},
+			read:    func(c Config) string { return strconv.FormatBool(c.EnforceSamplingParams) },
+			fromEnv: "false",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"the opposite value", []string{"--enforce-sampling-params=true"}, "true"},
 			},
 		},
 		{
-			name: "chat reasoning effort",
-			env:  map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": "true"},
-			args: []string{"-served-model", servedModel},
-			check: func(t *testing.T, cfg Config) {
-				if !cfg.ChatReasoningEffort {
-					t.Error("chat-reasoning-effort: want true, got false")
-				}
+			name:    "chat reasoning effort",
+			env:     map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": "true"},
+			read:    func(c Config) string { return strconv.FormatBool(c.ChatReasoningEffort) },
+			fromEnv: "true",
+			spellings: []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"its compiled default, spelled out", []string{"--chat-reasoning-effort=false"}, "false"},
 			},
 		},
 	}
-	for _, tt := range envOverrides {
-		t.Run("env overrides flag/"+tt.name, func(t *testing.T) {
-			cfg, err := loadConfig(tt.args, envLookup(tt.env))
+	for _, tt := range envDefaults {
+		// the served model is the one flag without a default, so it is the only one the
+		// other cases have to give on the command line
+		absent := []string(nil)
+		if tt.name != "served model" {
+			absent = []string{"-served-model", servedModel}
+		}
+		t.Run("the environment supplies the default/"+tt.name, func(t *testing.T) {
+			cfg, err := loadConfig(absent, envLookup(tt.env))
 			if err != nil {
 				t.Fatalf("loadConfig: %v", err)
 			}
-			tt.check(t, cfg)
+			if got := tt.read(cfg); got != tt.fromEnv {
+				t.Errorf("want %q from the environment, got %q", tt.fromEnv, got)
+			}
 		})
+		for _, spelling := range tt.spellings {
+			t.Run("the flag wins over the environment/"+tt.name+"/"+spelling.name, func(t *testing.T) {
+				cfg, err := loadConfig(append(append([]string(nil), absent...), spelling.args...), envLookup(tt.env))
+				if err != nil {
+					t.Fatalf("loadConfig: %v", err)
+				}
+				if got := tt.read(cfg); got != spelling.want {
+					t.Errorf("want %q from the flag, got %q", spelling.want, got)
+				}
+			})
+		}
 	}
 
-	t.Run("empty env overrides a string flag with the empty string", func(t *testing.T) {
-		// The flag value is valid, so the load only fails because the empty environment
-		// value replaced it and validation rejects the empty string.
+	t.Run("an explicit flag wins over an empty or unparseable environment value", func(t *testing.T) {
+		// The environment value is never read for a flag given on the command line, so it
+		// cannot replace the flag's value nor make the load fail.
+		for _, tt := range []struct {
+			name string
+			env  map[string]string
+			args []string
+			read func(Config) string
+			want string
+		}{
+			{
+				name: "empty port",
+				env:  map[string]string{"DEEPSEEK41F_RP_PORT": ""},
+				args: []string{"--served-model", servedModel, "--port", "9100"},
+				read: func(c Config) string { return strconv.Itoa(c.Port) },
+				want: "9100",
+			},
+			{
+				name: "unparseable port",
+				env:  map[string]string{"DEEPSEEK41F_RP_PORT": "http"},
+				args: []string{"--served-model", servedModel, "--port", "9100"},
+				read: func(c Config) string { return strconv.Itoa(c.Port) },
+				want: "9100",
+			},
+			{
+				name: "unparseable enable extended models",
+				env:  map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "maybe"},
+				args: []string{"--served-model", servedModel, "--enable-extended-models=false"},
+				read: func(c Config) string { return strconv.FormatBool(c.EnableExtendedModels) },
+				want: "false",
+			},
+			{
+				name: "empty chat reasoning effort",
+				env:  map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": ""},
+				args: []string{"--served-model", servedModel, "--chat-reasoning-effort"},
+				read: func(c Config) string { return strconv.FormatBool(c.ChatReasoningEffort) },
+				want: "true",
+			},
+			{
+				name: "empty target",
+				env:  map[string]string{"DEEPSEEK41F_RP_TARGET": ""},
+				args: []string{"--served-model", servedModel, "--target", "http://flag.test:8000"},
+				read: func(c Config) string { return c.Target },
+				want: "http://flag.test:8000",
+			},
+			{
+				name: "empty virtual model prefix",
+				env:  map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": ""},
+				args: []string{"--served-model", servedModel, "--virtual-model-prefix", "from-flag"},
+				read: func(c Config) string { return c.VirtualModelPrefix },
+				want: "from-flag",
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg, err := loadConfig(tt.args, envLookup(tt.env))
+				if err != nil {
+					t.Fatalf("loadConfig: %v", err)
+				}
+				if got := tt.read(cfg); got != tt.want {
+					t.Errorf("want %q from the flag, got %q", tt.want, got)
+				}
+			})
+		}
+	})
+
+	t.Run("the served model has no default of its own", func(t *testing.T) {
+		// Left out and without an environment variable, the served model stays empty, which
+		// the validation of the configuration rejects.
+		cfg, err := loadConfig(nil, noEnv)
+		if err == nil {
+			t.Fatalf("loadConfig: want an error for the missing served model, got %+v", cfg)
+		}
+		if !strings.Contains(err.Error(), "served model name") {
+			t.Errorf("loadConfig: want an error about the served model name, got %v", err)
+		}
+		if cfg.ServedModelName != "" {
+			t.Errorf("served-model: want it empty, got %q", cfg.ServedModelName)
+		}
+	})
+
+	t.Run("an empty string env makes a required field empty", func(t *testing.T) {
+		// A string environment value is taken literally, the empty string included, and the
+		// flag it fills is left out, so the empty value is the configuration's and the
+		// validation rejects it.
 		for _, tt := range []struct {
 			name   string
 			env    map[string]string
@@ -211,20 +357,32 @@ func TestConfigLoad(t *testing.T) {
 			{
 				name:   "served model",
 				env:    map[string]string{"DEEPSEEK41F_RP_SERVED_MODEL_NAME": ""},
-				args:   []string{"-served-model", servedModel},
+				args:   nil,
 				detail: "served model name",
 			},
 			{
-				name:   "virtual model prefix",
-				env:    map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": ""},
-				args:   []string{"-served-model", servedModel, "-virtual-model-prefix", "from-flag"},
-				detail: "virtual model prefix",
+				name:   "listen",
+				env:    map[string]string{"DEEPSEEK41F_RP_LISTEN": ""},
+				args:   []string{"-served-model", servedModel},
+				detail: "listen address",
 			},
 			{
 				name:   "target",
 				env:    map[string]string{"DEEPSEEK41F_RP_TARGET": ""},
-				args:   []string{"-served-model", servedModel, "-target", "http://flag.test:8000"},
+				args:   []string{"-served-model", servedModel},
 				detail: "target",
+			},
+			{
+				name:   "loglevel",
+				env:    map[string]string{"DEEPSEEK41F_RP_LOGLEVEL": ""},
+				args:   []string{"-served-model", servedModel},
+				detail: "log level",
+			},
+			{
+				name:   "virtual model prefix",
+				env:    map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": ""},
+				args:   []string{"-served-model", servedModel},
+				detail: "virtual model prefix",
 			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
@@ -246,13 +404,38 @@ func TestConfigLoad(t *testing.T) {
 		}{
 			{"empty port", map[string]string{"DEEPSEEK41F_RP_PORT": ""}},
 			{"unparseable port", map[string]string{"DEEPSEEK41F_RP_PORT": "http"}},
+			{"whitespace-only port", map[string]string{"DEEPSEEK41F_RP_PORT": " "}},
+			{"port with surrounding whitespace", map[string]string{"DEEPSEEK41F_RP_PORT": " 9000 "}},
 			{"empty enable extended models", map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": ""}},
 			{"unparseable enforce sampling params", map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "maybe"}},
+			{"whitespace-only enforce sampling params", map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": " "}},
 			{"empty chat reasoning effort", map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": ""}},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				if _, err := loadConfig([]string{"-served-model", servedModel}, envLookup(tt.env)); err == nil {
+				_, err := loadConfig([]string{"-served-model", servedModel}, envLookup(tt.env))
+				if err == nil {
 					t.Fatal("loadConfig: want an error, got none")
+				}
+				// the error names the variable the value came from
+				for envName := range tt.env {
+					if !strings.Contains(err.Error(), envName) {
+						t.Errorf("loadConfig: want an error about %s, got %v", envName, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("a parsed environment value is validated", func(t *testing.T) {
+		// the port parses, so the load reaches the validation, which rejects the range
+		for _, port := range []string{"0", "65536", "-1"} {
+			t.Run(port, func(t *testing.T) {
+				_, err := loadConfig([]string{"-served-model", servedModel}, envLookup(map[string]string{"DEEPSEEK41F_RP_PORT": port}))
+				if err == nil {
+					t.Fatal("loadConfig: want an error for an out of range port, got none")
+				}
+				if !strings.Contains(err.Error(), "port must be between 1 and 65535") {
+					t.Errorf("loadConfig: want the port range error, got %v", err)
 				}
 			})
 		}
