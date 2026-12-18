@@ -14,7 +14,7 @@ Chat Completions, Responses, Completions, Tokenize and Models.
 
 ## Installation
 
-Requirements: Go 1.26 or later.
+Requirements: Go 1.26 or later. That is the minimum the module declares in [`go.mod`](go.mod), and the toolchain the container image compiles with ([`Dockerfile`](Dockerfile)). The binaries of a `vX.Y.Z` release are built with the latest patch of the Go 1.27 line instead (`GO_LINE` in the release workflow, fetched with `check-latest`), so a published release carries a standard library Go still maintains rather than the oldest one the module builds with.
 
 ```bash
 go build -o deepseek-41f-rp .
@@ -22,9 +22,9 @@ go build -o deepseek-41f-rp .
 
 ## Docker
 
-The [`Dockerfile`](Dockerfile) builds a container image holding the binary, the `ca-certificates` a `https` target needs, and an unprivileged `deepseek41frp` user it runs as. The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables, the proxy reading no file ([Configuration](#configuration)).
+The [`Dockerfile`](Dockerfile) builds a container image holding the binary, the `ca-certificates` a `https` target needs, the `curl` its `HEALTHCHECK` probes with, and an unprivileged `deepseek41frp` user it runs as. The image bakes no configuration in: it sets no `DEEPSEEK41F_RP_*` variable, and in particular no served model, without which the proxy refuses to start — a container started without `DEEPSEEK41F_RP_SERVED_MODEL_NAME` exits 1 on `load config: served model name cannot be empty`. The `--target` default of `http://127.0.0.1:8000` points at the container itself from inside it, so give it the backend as well. Everything comes from flags or `DEEPSEEK41F_RP_*` variables, the proxy reading no file ([Configuration](#configuration)).
 
-The CI workflow builds the image on every pushed tag whose name starts with `v`, and pushes it to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>` and as `:latest`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository.
+The CI workflow builds the image on every pushed tag that is a version and nothing else — the strict `vX.Y.Z` pattern the release workflow uses, so a tag such as `vtest` or `v1.2` triggers no run at all, builds nothing and moves no `:latest` — and pushes it to the GitHub Container Registry as `ghcr.io/<owner>/deepseek-41f-rp:<tag>` and as `:latest`, `<owner>` being the repository owner (`github.repository_owner`) — `ghcr.io/hekmon/deepseek-41f-rp:v0.1.0` for this repository.
 
 ```bash
 docker run -d --name deepseek-41f-rp \
@@ -35,6 +35,30 @@ docker run -d --name deepseek-41f-rp \
 ```
 
 `your-backend` is a host the container can reach. `-p 9000:9000` publishes the port the proxy listens on inside the container, 9000 by default; if you give it another port, publish that one — `-p 8080:8080 -e DEEPSEEK41F_RP_PORT=8080` — and the image's `HEALTHCHECK` follows it, probing `http://localhost:${DEEPSEEK41F_RP_PORT:-9000}/health`.
+
+An image built from the repository carries no version: `.dockerignore` keeps `.git` out of the build context, so the Go build has no history to stamp into the binary and `--version` reports `(devel)` — in the image CI publishes as well. The image compiles with the `golang:1.26-bookworm` toolchain its `Dockerfile` names, the minimum the module builds with, rather than the Go line a release binary is built with ([Installation](#installation)).
+
+Stopping a container is a graceful shutdown of the proxy, which asks up to 3 minutes for the requests in flight to end ([Graceful Shutdown](#graceful-shutdown)), and Docker's own default is far shorter: `docker stop` sends `SIGTERM` and kills the container 10 seconds later, which cuts off a long response the proxy was still draining. Give the stop the time the drain needs, either per command:
+
+```bash
+docker stop -t 180 deepseek-41f-rp
+```
+
+or on the container's own configuration, with `--stop-timeout 180` on `docker run`. Docker Compose takes the same wait from the service's `stop_grace_period`, 10 seconds when the file leaves it unset, so a Compose file starts the service with:
+
+```yaml
+services:
+  deepseek-41f-rp:
+    image: ghcr.io/hekmon/deepseek-41f-rp:latest
+    environment:
+      DEEPSEEK41F_RP_TARGET: http://your-backend:8000
+      DEEPSEEK41F_RP_SERVED_MODEL_NAME: deepseek-ai/DeepSeek-V4.1-Flash
+    ports:
+      - "9000:9000"
+    stop_grace_period: 3m
+```
+
+A second `SIGTERM` or `SIGINT` during the drain ends the process at once, so a stop that is too short can always be repeated to stop the container sooner.
 
 ## Usage
 
@@ -55,7 +79,7 @@ export DEEPSEEK41F_RP_SERVED_MODEL_NAME="deepseek-ai/DeepSeek-V4.1-Flash"
 
 Point your client at the proxy root `http://localhost:9000`: the OpenAI-compatible endpoints live under `/v1`, so an OpenAI SDK's `base_url` is `http://localhost:9000/v1` (the SDK appends `/chat/completions`), while `/tokenize` and `/health` are served at the root, as on vLLM. Use the base model `<prefix>`; add `--enable-extended-models` only if you also want the preset model names described under [Virtual Models](#virtual-models).
 
-Run it with `--help` (or `-h`) to list the options, and with `--version` (or `-v`) to print the version of the build: the module version Go records in the binary, the Go version it was built with and the platform (`os/arch`). Neither starts the proxy.
+Run it with `--help` (or `-h`) to list the options, and with `--version` (or `-v`) to print the version of the build: the module version Go records in the binary — `(devel)` for a build the Go tool made without the repository's git history, as the container image is ([Docker](#docker)) — the Go version it was built with and the platform (`os/arch`). Neither starts the proxy.
 
 ## Configuration
 
@@ -67,7 +91,7 @@ A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP
 |------|---------------------|---------|-------------|
 | `--listen` | `DEEPSEEK41F_RP_LISTEN` | `0.0.0.0` | IP address to listen on |
 | `--port` | `DEEPSEEK41F_RP_PORT` | `9000` | Port to listen on (1–65535) |
-| `--target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | The backend to forward to: an `http` or `https` URL naming a host, with an optional base path that prefixes every forwarded path |
+| `--target` | `DEEPSEEK41F_RP_TARGET` | `http://127.0.0.1:8000` | The backend to forward to: an `http` or `https` URL naming a host, with no username or password in it, and an optional base path that prefixes every forwarded path |
 | `--loglevel` | `DEEPSEEK41F_RP_LOGLEVEL` | `INFO` | Log level (COMPLETE, DEBUG, INFO, WARN, ERROR); an unknown value falls back to INFO |
 | `--served-model` | `DEEPSEEK41F_RP_SERVED_MODEL_NAME` | (required) | Backend model name the proxy forwards as |
 | `--virtual-model-prefix` | `DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX` | `deepseek41f` | Prefix for the virtual model names |
@@ -75,7 +99,7 @@ A string variable is taken literally, the empty string included: `DEEPSEEK41F_RP
 | `--enforce-sampling-params` | `DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS` | `false` | `false`: fill only the `temperature`/`top_p` the client omitted. `true`: always set both to 1.0 |
 | `--chat-reasoning-effort` | `DEEPSEEK41F_RP_CHAT_REASONING_EFFORT` | `false` | `false`: ask for reasoning off with `none`. `true`: use the chat template's own value `chat` |
 
-The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, with a port outside 1–65535, or with a `--target` that is not a parsable `http` or `https` URL naming a host — `backend.test:8000`, `ftp://backend.test`, `http://` and `http://[::1` are all refused. A base path in the URL is kept and prefixes every forwarded path. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
+The proxy refuses to start with an empty served model name, virtual model prefix, listen address, target or log level, with a port outside 1–65535, or with a `--target` that is not a parsable `http` or `https` URL naming a host — `backend.test:8000`, `ftp://backend.test`, `http://` and `http://[::1` are all refused. A `--target` carrying credentials is refused as well: a URL with a username or a password in it, `http://user:pass@backend.test:8000` or `http://user@backend.test:8000`, stops the proxy at startup, and the error repeats neither the username nor the password — nor does the error of a target that cannot be parsed at all. The proxy never sends a target's credentials anywhere, so a target carrying them is a configuration error it reports rather than a value it drops silently. A base path in the URL is kept and prefixes every forwarded path. Each flag may be given only once: a repeated flag is refused at startup rather than silently taking the last value. Flags are written `--flag` here; the single-dash `-flag` spelling is accepted as well.
 
 ## Endpoints
 
@@ -89,11 +113,13 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 | `GET /health` | `{"status":"healthy"}` |
 | any other path | Forwarded to the backend unchanged |
 
-Routes are matched by method as well as path: the four JSON routes are registered for `POST`, and `/v1/models` and `/health` for `GET` (a `GET` route also answers `HEAD`). A known path called with another method — `GET /v1/chat/completions`, `POST /health` — matches no route of its own and falls to the catch-all, which forwards it to the backend unchanged.
+Routes are matched by method as well as path: the four JSON routes are registered for `POST`, and `/v1/models` and `/health` for `GET` (a `GET` route also answers `HEAD`). A `HEAD /v1/models` is forwarded to the backend the way any request is, and the backend's status and headers are relayed unchanged: there is no body to read, so no virtual model entry is added or adapted. A known path called with another method — `GET /v1/chat/completions`, `POST /health` — matches no route of its own and falls to the catch-all, which forwards it to the backend unchanged.
 
-Requests go to `--target`, and everything the proxy does not need to change travels untouched: your query string, every other body member, and your headers (including `Authorization`) save the hop-by-hop headers and, on a streaming JSON request, `Accept-Encoding` ([Transport and stream limits](#known-backend-limitations)). It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend. It neither sets nor strips `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: whatever your client sent in those headers is what the backend receives, so a backend behind the proxy must not trust them to learn who is calling, or the proxy must be reachable only by clients you trust. A JSON body is read into a map, so a key repeated in one keeps its last value.
+Requests go to `--target`, and everything the proxy does not need to change travels untouched: your query string, every other body member, and your headers (including `Authorization`), with two exceptions — the hop-by-hop headers are dropped, and `Accept-Encoding` is replaced with `identity` on every request the proxy sends to the backend ([Transport and stream limits](#known-backend-limitations)). It does not terminate TLS, authenticate clients or rate limit, so it shares the backend's exposure boundary — do not expose the proxy to any network you would not expose the backend to. It is not a load balancer: it forwards to one backend. It neither sets nor strips `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: whatever your client sent in those headers is what the backend receives, so a backend behind the proxy must not trust them to learn who is calling, or the proxy must be reachable only by clients you trust. A JSON body is read into a map, so a key repeated in one keeps its last value.
 
-On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text.
+Every request the proxy makes to the backend carries `Accept-Encoding: identity`, whatever encoding your client asked for: the client's value is replaced, not forwarded. The proxy compresses no response either, so a client sending `Accept-Encoding: gzip` receives the backend's uncompressed answer, which is a valid HTTP response (a client that advertised gzip has advertised that it accepts an identity one). A backend must honour `identity`: the proxy parses the JSON bodies it rewrites, and a compressed one would not parse. Passthrough and raw `/tokenize` answers are relayed as they came, headers and bytes alike, so whatever the backend sent travels through.
+
+On `/v1/chat/completions`, `/v1/responses` and `/v1/completions`, a `model` that is missing, not a string or not a virtual model is answered with HTTP 400 and no request reaches the backend. `/tokenize` answers HTTP 400 the same way for a `model` that is not a string or not a virtual model, and fills in the served model when `model` is absent or empty. A reasoning effort value the proxy cannot read is answered with HTTP 400 on the base model of Chat Completions, Responses and a messages-form `/tokenize` naming a virtual model; it is not read on `/v1/completions` or a raw-form `/tokenize`, where only the model name is handled. A backend error comes back with the backend's own status code and text — unless the proxy cannot relay it, a body over the 100 MiB cap it reads into memory for one ([Transport and stream limits](#known-backend-limitations)), which it answers itself with HTTP 502.
 
 ## Virtual Models
 
@@ -175,6 +201,8 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502. A backend 2xx body that is not a JSON object is answered with HTTP 500, and a body with no reference list to clone the served entry from — no `models` or `data` array, or an empty one — is relayed unchanged.
 
+A `HEAD /v1/models` asks for the same list without its body. It is forwarded to the backend the way any request is, and the backend's status and headers are relayed unadapted: with no body to read there is no served entry to clone, so no virtual model entry is added. The backend's list is read into memory, capped at 100 MiB like every other backend body the proxy reads; a larger one is answered with HTTP 502 and nothing of it is forwarded.
+
 ## Token Counting
 
 `POST /tokenize` forwards to the backend's tokenizer with the same prompt a chat request would build, so on a backend whose `/tokenize` applies the chat template its count matches `usage.prompt_tokens`. A body naming a virtual model with a `messages` array gets the same model, effort and reasoning treatment as a chat request; any other body (a raw `prompt` or `content`) only gets the model name. A `model` member that is absent or empty is filled in with the served model. Messages and tools must be in Chat Completions API format.
@@ -239,11 +267,11 @@ thinking = message.reasoning_content or message.reasoning
 |-------|-------------|
 | `COMPLETE` | Most verbose - includes the original request, the rewritten request and the response bodies, up to 64 KiB each |
 | `DEBUG` | Debug information including parameter application details |
-| `INFO` | General operational information |
+| `INFO` | General operational information, and the request log: each request's method, host, URI, client address and headers as it arrives, then its response status and time once handled |
 | `WARN` | Warning messages |
 | `ERROR` | Error messages only |
 
-⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). The `COMPLETE` log level dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
+⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). Every request is logged at `INFO` with its headers, and the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key` and `Api-Key` are replaced with `<redacted>` before they are written. Those five are the only ones redacted: every other header value is logged as it came, so a client that carries a secret in a header of its own (`X-My-Token`, say) writes it into the log in plaintext. The `COMPLETE` log level goes further and dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled, saying that request header values outside the sanitized list and those bodies are logged. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
 
 ## systemd Integration
 
@@ -282,17 +310,21 @@ The server supports graceful shutdown with a 3-minute timeout to allow in-flight
 
 When running under systemd, the proxy tells the service manager it is stopping before it drains, and the unit's `TimeoutStopSec` must cover the grace period: set it to at least 180 seconds. The systemd default of 90 seconds is shorter than the 3-minute grace, and systemd would kill the proxy in the middle of the drain.
 
+Docker is shorter still: `docker stop` waits 10 seconds before it kills the container, so give it the time the drain needs — `docker stop -t 180`, `--stop-timeout 180` on `docker run`, or `stop_grace_period: 3m` in a Compose file ([Docker](#docker)). A second `SIGINT` or `SIGTERM` ends the drain at once, so a stop that proves too short can be sent again.
+
 ## Known Backend Limitations
 
-These are properties of the backends the proxy forwards to, not of the proxy. The proxy relays what they answer.
+These are properties of the backends the proxy forwards to, not of the proxy: the proxy relays what they answer. The proxy's own transport limits, which a backend has to work within, close the list.
 
 - **`/v1/completions` is raw continuation on both backends.** There is no chat template and no reasoning channel: no think-tag delimiters, no reasoning member in the response, no reasoning breakdown in `usage`. Effort values such as `none`, `50` or a bogus one all return HTTP 200 with an unchanged envelope. Output may ramble, repeat or even be empty. Prompt arrays are accepted by vLLM and rejected by Basalt with HTTP 400.
 - **vLLM 0.35 rejects the numeric effort values on `/v1/responses` with HTTP 400.** That schema only accepts the seven names `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, so the numbers the proxy sends for the ladder levels — and any client integer effort — fail validation there. On that build `/v1/responses` answers HTTP 400 unless reasoning is off: only the off value `none` passes (`chat` is rejected too). The proxy keeps sending the numbers, so the endpoint works unchanged on a backend that accepts them. Basalt's `/v1/responses` accepts the whole ladder.
 - **The `chat` off value is rejected by both backends.** With `--chat-reasoning-effort` on, the value every endpoint tested refuses comes back as HTTP 400 (and HTTP 500 in one vLLM case). Leave the option off unless your backend accepts the chat template's own value.
 - **On Basalt, `/tokenize` is a raw-string tokenizer only.** It takes `{"content": "..."}` and has no message support, so a messages-form `/tokenize` request gets the backend's HTTP 400. Basalt offers no chat-prompt token counting there either: its `/v1/messages/count_tokens` ignores effort and reasoning members, and its `input_tokens` does not match the mode-dependent chat `prompt_tokens`.
 - **On vLLM, `/tokenize` parity with chat `usage.prompt_tokens` is not guaranteed.** It holds for the payloads measured (default, reasoning off, a low effort, an explicit numeric effort) but not for arbitrary messages, templates or other vLLM versions. Assistant reasoning is not rendered by that endpoint.
-- **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
-- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. The server does bound how long a client may take to send the headers of a request (10 seconds) and how long an idle connection is kept (120 seconds); reading a request and writing a response are unbounded. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A single streamed SSE event is capped at 10 MiB. A backend may end an SSE event with a blank line of LF or of CRLF; the terminator it used is preserved as the proxy relays the event. On a streaming JSON request — one of the three completion routes with `"stream": true` — the proxy drops the client's `Accept-Encoding` header, so its transport negotiates the compression itself and undoes it before the proxy rewrites the events; every other request forwards `Accept-Encoding` as it came. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
+- **Session affinity is the backend's business.** The proxy guarantees no session affinity of its own and forwards your headers (the hop-by-hop headers and `Accept-Encoding` aside, on every route) and unknown body members untouched; whether a backend binds a request to a session is up to that backend.
+- **Transport and stream limits.** There are no global request or response timeouts — a client disconnect cancels the request upstream. The server does bound how long a client may take to send the headers of a request (10 seconds) and how long an idle connection is kept (120 seconds); reading a request and writing a response are unbounded. Request bodies on the four JSON POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/tokenize`) are capped at 100 MiB (HTTP 413 beyond that); `/v1/models` and the catch-all path apply no body limit. A request body that ends before the length it declared, or that cannot be read at all, is answered with HTTP 400 and never reaches the backend. Those four routes send the body they rewrote, of a length the proxy knows itself, so the backend receives it under that `Content-Length` and with no chunked framing, whether the client sent a chunked body or a fixed-length one. A single streamed SSE event is capped at 10 MiB. A backend may end an SSE event with a blank line of LF or of CRLF; the terminator it used is preserved as the proxy relays the event. A streaming response that fails after its headers were sent ends at the point of failure: the proxy adds no error status or body, so the client sees a truncated stream.
+- **Backend response size cap.** The backend bodies the proxy reads into memory — a non-streaming completion answer or error, a `/tokenize` answer and a `GET /v1/models` list — are capped at 100 MiB. A larger one is answered with HTTP 502 and the proxy's own JSON error, with no part of the backend's body forwarded. Passthrough answers and SSE streams are not read into memory and keep streaming as they arrive. A rewritten streaming answer drops any `Content-Length` the backend declared for it, which would cut the rewritten stream short; error streams and catch-all relays keep the length the backend declared.
+- **Encoding between the proxy and the backend.** Every request the proxy makes to the backend asks for its answer as it is — `Accept-Encoding: identity`, on the four JSON routes, `/tokenize`, `/v1/models` and the catch-all alike — replacing whatever encoding the client asked for, and the proxy compresses nothing itself. A client sending `Accept-Encoding: gzip` therefore receives the backend's uncompressed answer, which is a valid HTTP response. The backend must honour `identity`: the JSON bodies the proxy parses and rewrites are ones a compressed answer would not let it read. A passthrough or raw `/tokenize` answer is relayed byte for byte with the headers the backend sent, compressed or not.
 
 ## Testing
 
