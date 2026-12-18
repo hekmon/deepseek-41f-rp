@@ -11,9 +11,12 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
-// models handles GET /v1/models: it fetches the backend model list and exposes one entry
-// per virtual model, each cloned from the served model's entry.
-func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
+// modelsHandler handles GET /v1/models: it fetches the backend model list and exposes one
+// entry per virtual model, each cloned from the served model's entry. A HEAD request, which
+// the router hands here as it does a GET, asks for the same list without its body: it is
+// forwarded as it came and the backend's answer is relayed as it came, with no entry to
+// adapt.
+func modelsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
 	virtualModels []string, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -32,7 +35,11 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		stripHopByHopHeaders(req)
 		req.RequestURI = "" // Clear RequestURI for client request
 
-		// Send request to backend
+		// Send request to backend. Every upstream failure on this endpoint is answered with
+		// the same flat 502, whatever the transport error, and this is deliberate: a client
+		// asking for the model list has nothing to do with a partial answer, and the four
+		// completion routes are the ones that tell a refused connection from another
+		// transport failure.
 		resp, err := httpCli.Do(req)
 		if err != nil {
 			logger.Error("failed to fetch models from backend", slog.Any("error", err))
@@ -41,11 +48,20 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 		}
 		defer func() { _ = resp.Body.Close() }()
 
+		// A HEAD request asks for the list without its body: there is no body to read and no
+		// entry to adapt, so the backend's status and headers are relayed as they came.
+		if r.Method == http.MethodHead {
+			copyHeaders(w, resp)
+			w.WriteHeader(resp.StatusCode)
+			return
+		}
+
 		// Read backend response
 		// Full body materialization is required to rewrite JSON fields in-place.
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			logger.Error("failed to read models response", slog.Any("error", err))
+			// The same flat 502 as above: the backend's list could not be read.
 			httpError(ctx, w, http.StatusBadGateway, logger)
 			return
 		}

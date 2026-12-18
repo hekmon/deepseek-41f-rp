@@ -110,6 +110,21 @@ func journalPriority(level slog.Level) string {
 	}
 }
 
+// logRewrittenRequestBody logs the rewritten request body of a completion route at the COMPLETE
+// level: the body itself when it is no larger than maxLoggedBodyBytes, and only its size beyond
+// that, so that a request dumps no more than the cap.
+func logRewrittenRequestBody(ctx context.Context, logger *slog.Logger, body []byte) {
+	if len(body) <= maxLoggedBodyBytes {
+		logger.Log(ctx, COMPLETE, "rewritten request body", slog.String("body", string(body)))
+		return
+	}
+	logger.Log(ctx, COMPLETE, "rewritten request body skipped",
+		slog.String("skipped", "body exceeds the logged body size"),
+		slog.Int("size", len(body)),
+		slog.Int("max_logged_body_bytes", maxLoggedBodyBytes),
+	)
+}
+
 // printExitError prints to logs the error the proxy exits with: a configuration or startup error,
 // printed outside the logs, before they exist or instead of them, with the priority of an error in
 // the journal only (where it would otherwise be taken for information).

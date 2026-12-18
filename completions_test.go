@@ -2,30 +2,11 @@ package main
 
 import (
 	"bytes"
-	"io"
-	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 )
-
-func testLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-// testLadder mirrors the numbered reasoning effort ladder.
-var testLadder = []struct {
-	Label string
-	Value float64
-}{
-	{Label: "minimal", Value: 18},
-	{Label: "low", Value: 27},
-	{Label: "medium", Value: 50},
-	{Label: "high", Value: 61},
-	{Label: "xhigh", Value: 84},
-	{Label: "max", Value: 100},
-}
 
 // effortRoute is one of the two routes that resolve a reasoning effort: a chat completion
 // or a tokenize request carrying a messages array.
@@ -74,9 +55,10 @@ func TestModelProfiles(t *testing.T) {
 		t.Run(prefix+"/gate off", func(t *testing.T) {
 			assertModelSet(t, "gate off",
 				buildModelProfiles(prefix, virtualModelNames(prefix, false)), []string{prefix})
+			assertModelOrder(t, virtualModelNames(prefix, false), []string{prefix})
 		})
 		t.Run(prefix+"/gate on", func(t *testing.T) {
-			assertModelSet(t, "gate on", buildModelProfiles(prefix, virtualModelNames(prefix, true)), []string{
+			want := []string{
 				prefix,
 				prefix + "-instruct",
 				prefix + "-thinking-minimal",
@@ -85,8 +67,19 @@ func TestModelProfiles(t *testing.T) {
 				prefix + "-thinking-high",
 				prefix + "-thinking-xhigh",
 				prefix + "-thinking-max",
-			})
+			}
+			assertModelSet(t, "gate on", buildModelProfiles(prefix, virtualModelNames(prefix, true)), want)
+			assertModelOrder(t, virtualModelNames(prefix, true), want)
 		})
+	}
+}
+
+// assertModelOrder fails unless the virtual model names are exactly want, in that order: the
+// order the extended gate lists them in, and the order /v1/models answers them in.
+func assertModelOrder(t *testing.T, got, want []string) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("virtual model order:\nwant %v\ngot  %v", want, got)
 	}
 }
 
@@ -128,7 +121,7 @@ func TestBaseModelEffortMapping(t *testing.T) {
 				}
 				body := proxy.sentBody(t)
 				assertNumber(t, "chat_template_kwargs.reasoning_effort",
-					kwarg(t, body)["reasoning_effort"], tt.want)
+					chatTemplateKwargsOf(t, body)["reasoning_effort"], tt.want)
 				assertAbsent(t, "backend request", body, "reasoning_effort", "enable_thinking", "thinking")
 			})
 		}
@@ -171,7 +164,7 @@ func TestOffEffortValue(t *testing.T) {
 				if rec.Code != http.StatusOK {
 					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 				}
-				got := kwarg(t, proxy.sentBody(t))["reasoning_effort"]
+				got := chatTemplateKwargsOf(t, proxy.sentBody(t))["reasoning_effort"]
 				if got != tt.wantValue {
 					t.Errorf("chat_template_kwargs.reasoning_effort: want the JSON string %q, got %T %v",
 						tt.wantValue, got, got)
@@ -252,7 +245,7 @@ func TestFixedModelForcesEffort(t *testing.T) {
 						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 					}
 					assertNumber(t, "chat_template_kwargs.reasoning_effort",
-						kwarg(t, proxy.sentBody(t))["reasoning_effort"], level.Value)
+						chatTemplateKwargsOf(t, proxy.sentBody(t))["reasoning_effort"], level.Value)
 				})
 			}
 		}
@@ -267,7 +260,7 @@ func TestFixedModelForcesEffort(t *testing.T) {
 				if rec.Code != http.StatusOK {
 					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 				}
-				got := kwarg(t, proxy.sentBody(t))["reasoning_effort"]
+				got := chatTemplateKwargsOf(t, proxy.sentBody(t))["reasoning_effort"]
 				if got != "none" {
 					t.Errorf("chat_template_kwargs.reasoning_effort: want the JSON string \"none\", got %T %v", got, got)
 				}
@@ -324,7 +317,7 @@ func TestEffortFieldsStripped(t *testing.T) {
 					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 				}
 				body := proxy.sentBody(t)
-				kwargs := kwarg(t, body)
+				kwargs := chatTemplateKwargsOf(t, body)
 				assertStripped(t, body, kwargs, true)
 				if kwargs["add_generation_prompt"] != false {
 					t.Errorf("chat_template_kwargs.add_generation_prompt: want false, got %v", kwargs["add_generation_prompt"])
@@ -356,7 +349,7 @@ func TestEffortFieldsStripped(t *testing.T) {
 			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 		}
 		body := proxy.sentBody(t)
-		kwargs := kwarg(t, body)
+		kwargs := chatTemplateKwargsOf(t, body)
 		assertStripped(t, body, kwargs, true)
 		if kwargs["custom"] != "kept" {
 			t.Errorf("chat_template_kwargs.custom: want kept, got %v", kwargs["custom"])
@@ -373,7 +366,7 @@ func TestEffortFieldsStripped(t *testing.T) {
 			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 		}
 		body := proxy.sentBody(t)
-		kwargs := kwarg(t, body)
+		kwargs := chatTemplateKwargsOf(t, body)
 		assertStripped(t, body, kwargs, false)
 		if kwargs["add_generation_prompt"] != false || kwargs["custom"] != "kept" {
 			t.Errorf("other chat_template_kwargs must be preserved, got %v", kwargs)

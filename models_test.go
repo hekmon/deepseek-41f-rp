@@ -1,36 +1,11 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"reflect"
 	"testing"
 )
-
-// modelsBody builds the backend model list body a /v1/models answer carries, from its entries.
-func modelsBody(data ...any) string {
-	entries := make([]any, 0, len(data))
-	entries = append(entries, data...)
-	return marshalJSONNoTest(map[string]any{
-		"object": "list",
-		"data":   entries,
-	})
-}
-
-// servedModelEntry returns a backend model entry for the served model.
-func servedModelEntry() map[string]any {
-	return map[string]any{
-		"id":            testServedModel,
-		"object":        "model",
-		"created":       float64(1700000000),
-		"max_model_len": float64(163840),
-		"owned_by":      "vllm",
-		"root":          "/models/served",
-		"parent":        nil,
-		"permission": []any{
-			map[string]any{"id": "modelperm-1", "allow_create_engine": false, "is_scaling": false},
-		},
-	}
-}
 
 // fetchModels runs GET /v1/models against the proxy.
 func fetchModels(t *testing.T, proxy *testProxy) (int, string, http.Header) {
@@ -539,6 +514,124 @@ func TestModelsEdgeCases(t *testing.T) {
 		status, responseBody, _ := fetchModels(t, proxy)
 		if status != http.StatusBadGateway {
 			t.Errorf("status: want 502, got %d (body %s)", status, responseBody)
+		}
+	})
+}
+
+// modelIDsInOrder returns the ids of the data entries of a /v1/models response, in the order
+// the response lists them.
+func modelIDsInOrder(t *testing.T, body string) []string {
+	t.Helper()
+	data, isArray := decodeObject(t, body)["data"].([]any)
+	if !isArray {
+		t.Fatalf("data: want an array, got %s", body)
+	}
+	ids := make([]string, 0, len(data))
+	for _, rawEntry := range data {
+		entry, isObject := rawEntry.(map[string]any)
+		if !isObject {
+			t.Fatalf("data entry: want an object, got %v", rawEntry)
+		}
+		id, isString := entry["id"].(string)
+		if !isString {
+			t.Fatalf("data entry: want a string id, got %v", entry)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// TestModelsOrder covers the order of the data entries of /v1/models: the virtual models as
+// the registry lists them, the base model first, then the instruct model, then one thinking
+// model per effort level in ascending order.
+func TestModelsOrder(t *testing.T) {
+	proxy := newJSONProxy(t, testConfig(), http.StatusOK, modelsBody(servedModelEntry()))
+	status, body, _ := fetchModels(t, proxy)
+	if status != http.StatusOK {
+		t.Fatalf("status: want 200, got %d (body %s)", status, body)
+	}
+	want := []string{
+		testPrefix,
+		testPrefix + "-instruct",
+		testPrefix + "-thinking-minimal",
+		testPrefix + "-thinking-low",
+		testPrefix + "-thinking-medium",
+		testPrefix + "-thinking-high",
+		testPrefix + "-thinking-xhigh",
+		testPrefix + "-thinking-max",
+	}
+	if got := modelIDsInOrder(t, body); !reflect.DeepEqual(got, want) {
+		t.Errorf("data order:\nwant %v\ngot  %v", want, got)
+	}
+}
+
+// TestModelsHead covers a HEAD request on /v1/models: the router hands it to the handler as
+// it hands it a GET, the request is forwarded with its method, and the backend's answer is
+// relayed with its status and its headers, hop-by-hop headers removed, and no body of the
+// proxy's own.
+func TestModelsHead(t *testing.T) {
+	t.Run("a bodiless 200 is relayed", func(t *testing.T) {
+		backend := newTestBackend(t, func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "1234")
+			w.Header().Set("X-Test", "kept")
+			w.Header().Set("Proxy-Authenticate", "Basic")
+			w.WriteHeader(http.StatusOK)
+		})
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.mux(), http.MethodHead, "/v1/models", nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Body.String(); got != "" {
+			t.Errorf("body: want none, got %q", got)
+		}
+		if got := rec.Header().Get("X-Test"); got != "kept" {
+			t.Errorf("X-Test: want kept, got %q", got)
+		}
+		if got := rec.Header().Get("Content-Length"); got != "1234" {
+			t.Errorf("Content-Length: want the backend value kept, got %q", got)
+		}
+		if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+			t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+		}
+		received := backend.last(t)
+		if received.Method != http.MethodHead {
+			t.Errorf("method: want HEAD forwarded, got %s", received.Method)
+		}
+		if received.Path != "/v1/models" {
+			t.Errorf("path: want /v1/models, got %s", received.Path)
+		}
+	})
+
+	t.Run("a backend error status is relayed", func(t *testing.T) {
+		backend := newTestBackend(t, func(w http.ResponseWriter) {
+			w.Header().Set("X-Test", "kept")
+			w.Header().Set("Proxy-Authenticate", "Basic")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.mux(), http.MethodHead, "/v1/models", nil, nil)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("status: want the backend status 503, got %d", rec.Code)
+		}
+		if got := rec.Body.String(); got != "" {
+			t.Errorf("body: want none, got %q", got)
+		}
+		if got := rec.Header().Get("X-Test"); got != "kept" {
+			t.Errorf("X-Test: want kept, got %q", got)
+		}
+		if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+			t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+		}
+	})
+
+	t.Run("an upstream failure answers 502", func(t *testing.T) {
+		client := &http.Client{Transport: failingTransport{err: errors.New("transport broke")}}
+		proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+		rec := proxy.send(t, proxy.mux(), http.MethodHead, "/v1/models", nil, nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("status: want 502, got %d", rec.Code)
 		}
 	})
 }

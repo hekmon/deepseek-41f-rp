@@ -9,10 +9,11 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
-// passthrough handles every path the proxy does not serve itself: it forwards the request to
-// the backend's address with its method, query string, body and end-to-end headers as they
-// come (hop-by-hop headers removed), then relays the backend's status, headers and body.
-func passthrough(httpCli *http.Client, target *url.URL, logger *slog.Logger) http.HandlerFunc {
+// passthroughHandler handles every path the proxy does not serve itself: it forwards the
+// request to the backend's address with its method, query string, body and end-to-end
+// headers as they come (hop-by-hop headers removed), then relays the backend's status,
+// headers and body.
+func passthroughHandler(httpCli *http.Client, target *url.URL, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Prepare
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))

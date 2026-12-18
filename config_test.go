@@ -8,18 +8,6 @@ import (
 	"testing"
 )
 
-// envLookup returns a lookup function over a fixed environment, so a config test never
-// reads the process environment.
-func envLookup(env map[string]string) func(string) (string, bool) {
-	return func(name string) (string, bool) {
-		value, exists := env[name]
-		return value, exists
-	}
-}
-
-// noEnv is an environment in which no variable is set.
-var noEnv = envLookup(nil)
-
 func TestConfigLoad(t *testing.T) {
 	const servedModel = "deepseek-ai/DeepSeek-V4.1-Flash"
 
@@ -489,10 +477,33 @@ func TestConfigLoad(t *testing.T) {
 			{"empty log level", func(c Config) Config { c.LogLevel = ""; return c }},
 			{"port zero", func(c Config) Config { c.Port = 0; return c }},
 			{"port too high", func(c Config) Config { c.Port = 65536; return c }},
+			{"target that is not a URL", func(c Config) Config { c.Target = "http://[::1"; return c }},
+			{"target without a scheme", func(c Config) Config { c.Target = "://backend.test"; return c }},
+			{"target without a host", func(c Config) Config { c.Target = "http://"; return c }},
+			{"target with a host and no scheme", func(c Config) Config { c.Target = "backend.test:8000"; return c }},
+			{"target with another scheme", func(c Config) Config { c.Target = "ftp://backend.test:8000"; return c }},
+			{"target with no scheme at all", func(c Config) Config { c.Target = "backend.test"; return c }},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				if err := tt.cfg(valid).Validate(); err == nil {
 					t.Error("Validate: want an error, got none")
+				}
+			})
+		}
+
+		// A target is an http or https URL, whose base path prefixes every forwarded path.
+		for _, target := range []string{
+			"http://127.0.0.1:8000",
+			"https://backend.test",
+			"http://backend.test:8000/base/path",
+			"https://backend.test/my%2Fbase/",
+			"http://[::1]:8000",
+		} {
+			t.Run("accepted target "+target, func(t *testing.T) {
+				accepted := valid
+				accepted.Target = target
+				if err := accepted.Validate(); err != nil {
+					t.Errorf("Validate(%q): want it accepted, got %v", target, err)
 				}
 			})
 		}

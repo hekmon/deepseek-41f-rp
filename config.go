@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -42,6 +43,16 @@ func (c Config) Validate() error {
 	}
 	if c.Target == "" {
 		return errors.New("target cannot be empty")
+	}
+	target, err := url.Parse(c.Target)
+	if err != nil {
+		return fmt.Errorf("target is not a URL: %w", err)
+	}
+	if target.Scheme != "http" && target.Scheme != "https" {
+		return errors.New("target must be an http or https URL")
+	}
+	if target.Host == "" {
+		return errors.New("target must name a host")
 	}
 	if c.LogLevel == "" {
 		return errors.New("log level cannot be empty")
@@ -207,7 +218,7 @@ func configFlags(getenv func(string) (string, bool)) ([]cli.Flag, map[string]*en
 		intFlag("port", envPort, 9000,
 			"the port to listen on, between 1 and 65535"),
 		stringFlag("target", envTarget, "http://127.0.0.1:8000",
-			"the backend to forward requests to, the default being a local vLLM; a path in this URL prefixes every forwarded path"),
+			"the backend to forward requests to, an http(s) URL with an optional base path, the default being a local vLLM"),
 		stringFlag("loglevel", envLogLevel, slog.LevelInfo.String(),
 			"the minimum level of the logs: COMPLETE, DEBUG, INFO, WARN or ERROR"),
 		stringFlag("served-model", envServedModelName, "",

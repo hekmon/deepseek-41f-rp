@@ -320,9 +320,11 @@ func TestModelSwapToServed(t *testing.T) {
 // TestChatTemplateKwargsNotObject covers the rejected chat_template_kwargs: anything that
 // is neither a JSON object nor JSON null is refused, and null is accepted.
 func TestChatTemplateKwargsNotObject(t *testing.T) {
-	// The request body this test sends each covered route of the shared table, and the
-	// subtest name it reports it under: the tokenize route runs on its messages form.
-	// /v1/completions carries no chat template, so it is not covered.
+	// The request body this test sends each covered route of the fixed routes, and the
+	// subtest name it reports it under: the tokenize route runs on its messages form. A
+	// route left out of the table below must say so, so that a renamed or new route cannot
+	// drop out of the test unnoticed.
+	notCovered := map[string]string{"completions": "carries no chat template"}
 	covered := map[string]struct {
 		name string
 		body func(model string) map[string]any
@@ -353,7 +355,10 @@ func TestChatTemplateKwargsNotObject(t *testing.T) {
 	for _, route := range jsonRoutes() {
 		routeCase, isCovered := covered[route.name]
 		if !isCovered {
-			continue
+			if _, known := notCovered[route.name]; known {
+				continue
+			}
+			t.Fatalf("route %q of the fixed routes is neither covered nor listed as not covered", route.name)
 		}
 		for _, model := range virtualModelNames(testPrefix, true) {
 			for _, tt := range notObjects {
@@ -385,9 +390,13 @@ func TestChatTemplateKwargsNotObject(t *testing.T) {
 // the client omitted them and always set when the enforcement is on, and no other sampling
 // member is added.
 func TestSamplingPolicy(t *testing.T) {
-	// The request body this test sends each covered route of the shared table, carrying
-	// the client's own temperature and top_p. The tokenize route fills no sampling
-	// default and /v1/completions takes none, so neither is covered.
+	// The request body this test sends each covered route of the fixed routes, carrying the
+	// client's own temperature and top_p. A route left out of the table below must say so, so
+	// that a renamed or new route cannot drop out of the test unnoticed.
+	notCovered := map[string]string{
+		"completions": "takes no sampling default",
+		"tokenize":    "fills no sampling default",
+	}
 	clientBodies := map[string]func(model string) map[string]any{
 		"chat completions": func(model string) map[string]any {
 			return map[string]any{"model": model, "messages": []any{}}
@@ -442,7 +451,10 @@ func TestSamplingPolicy(t *testing.T) {
 			for _, route := range jsonRoutes() {
 				routeBody, isCovered := clientBodies[route.name]
 				if !isCovered {
-					continue
+					if _, known := notCovered[route.name]; known {
+						continue
+					}
+					t.Fatalf("route %q of the fixed routes is neither covered nor listed as not covered", route.name)
 				}
 				t.Run(route.name+"/"+model+"/client values/enforce="+strconv.FormatBool(enforce), func(t *testing.T) {
 					cfg := testConfig()
@@ -464,11 +476,8 @@ func TestSamplingPolicy(t *testing.T) {
 					body := proxy.sentBody(t)
 					assertNumber(t, "temperature", body["temperature"], wantTemperature)
 					assertNumber(t, "top_p", body["top_p"], wantTopP)
-					for _, member := range []string{"top_k", "min_p", "presence_penalty", "repetition_penalty", "frequency_penalty"} {
-						if value, present := body[member]; present {
-							t.Errorf("%s: no other sampling member may be added, got %v", member, value)
-						}
-					}
+					assertAbsent(t, "backend request", body,
+						"top_k", "min_p", "presence_penalty", "repetition_penalty", "frequency_penalty")
 				})
 			}
 		}

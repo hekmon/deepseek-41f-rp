@@ -70,19 +70,31 @@ var hopByHopHeaders = []string{
 	"Upgrade",
 }
 
-// stripHopByHopHeaders removes hop-by-hop headers from the request before proxying
+// stripHopByHopHeaders removes the hop-by-hop headers from the request before proxying
 func stripHopByHopHeaders(req *http.Request) {
+	stripHopByHop(req.Header)
+}
+
+// stripHopByHop removes the hop-by-hop headers from headers: every header the Connection
+// headers of the message nominate, which RFC 7230 §6.1 makes hop-by-hop for that message
+// only, then the fixed list above.
+func stripHopByHop(headers http.Header) {
+	for _, connection := range headers.Values("Connection") {
+		for token := range strings.SplitSeq(connection, ",") {
+			if name := strings.TrimSpace(token); name != "" {
+				headers.Del(name)
+			}
+		}
+	}
 	for _, h := range hopByHopHeaders {
-		req.Header.Del(h)
+		headers.Del(h)
 	}
 }
 
 // copyHeaders copies response headers from backend response to the client ResponseWriter,
 // stripping hop-by-hop headers that must not be forwarded by proxies.
 func copyHeaders(w http.ResponseWriter, resp *http.Response) {
-	for _, h := range hopByHopHeaders {
-		resp.Header.Del(h)
-	}
+	stripHopByHop(resp.Header)
 	for header, values := range resp.Header {
 		for _, value := range values {
 			w.Header().Add(header, value)
@@ -144,11 +156,11 @@ func parseJSONObject(body []byte) (map[string]any, error) {
 	return data, nil
 }
 
-// readJSONObject reads the request body within the body size limit and parses it as a
-// JSON object. The second return value is the status code to answer with, 0 on success.
-func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger) (map[string]any, int) {
+// readJSONObject reads the request body within limit bytes and parses it as a JSON object.
+// The second return value is the status code to answer with, 0 on success.
+func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger, limit int64) (map[string]any, int) {
 	// Full body materialization is required to rewrite JSON fields in-place.
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	requestBody, err := io.ReadAll(r.Body)
 	if err != nil {
 		logger.Error("failed to read body", slog.String("error", err.Error()))
@@ -173,11 +185,14 @@ func transportErrorStatus(err error) int {
 }
 
 // sendUpstream sends the materialised request body to the backend for the four fixed POST
-// routes, each of which the router matched against its one literal pattern. On a transport
+// routes, each of which the router matched against its one literal pattern. A streaming
+// request drops the client's Accept-Encoding header instead of forwarding it: the proxy
+// rewrites the events of the stream as they pass, so the compression must be one the
+// transport negotiates itself and undoes on the way back, which gzip is. On a transport
 // error it answers the client itself and returns nil: 502 when the connection was refused,
 // 500 for any other transport error.
 func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, target *url.URL,
-	requestBody []byte, logger *slog.Logger) *http.Response {
+	requestBody []byte, stream bool, logger *slog.Logger) *http.Response {
 	ctx := r.Context()
 	outreq := r.Clone(ctx)
 	// The router matched the fixed pattern against the decoded path, so the decoded path is
@@ -186,6 +201,9 @@ func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, 
 	outreq.URL.RawPath = ""
 	rewriteRequestURL(outreq, target)
 	stripHopByHopHeaders(outreq)
+	if stream {
+		outreq.Header.Del("Accept-Encoding")
+	}
 	outreq.Body = io.NopCloser(bytes.NewReader(requestBody))
 	outreq.ContentLength = int64(len(requestBody))
 	outreq.RequestURI = ""

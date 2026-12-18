@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -24,11 +25,8 @@ const (
 	// maxLoggedBodyBytes is the largest request or response body the COMPLETE log level dumps:
 	// a larger body is not logged, only its size is, and the request is served as usual.
 	maxLoggedBodyBytes = 64 * 1024
-)
-
-var (
 	// statusInterval is how often the proxy renders its status for systemd, which it sends only
-	// when it changed. A variable for tests.
+	// when it changed.
 	statusInterval = 10 * time.Second
 )
 
@@ -52,20 +50,20 @@ func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map
 	mux := http.NewServeMux()
 	// Explicit handlers for POST paths that need transformation
 	mux.HandleFunc("POST /tokenize", httplogger.LogFunc(
-		tokenize(httpCli, target, cfg, profiles, logger, modifiedRequests),
+		tokenizeHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
 	))
 	mux.HandleFunc("POST /v1/responses", httplogger.LogFunc(
-		responses(httpCli, target, cfg, profiles, logger, modifiedRequests),
+		responsesHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
 	))
 	mux.HandleFunc("POST /v1/chat/completions", httplogger.LogFunc(
-		chatCompletions(httpCli, target, cfg, profiles, logger, modifiedRequests),
+		chatCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
 	))
 	mux.HandleFunc("POST /v1/completions", httplogger.LogFunc(
-		legacyCompletions(httpCli, target, cfg, profiles, logger, modifiedRequests),
+		legacyCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
 	))
 	// Models endpoint handler (enriches backend models with virtual model names)
 	mux.HandleFunc("GET /v1/models", httplogger.LogFunc(
-		models(httpCli, target, cfg, profiles, virtualModels, logger),
+		modelsHandler(httpCli, target, cfg, profiles, virtualModels, logger),
 	))
 	// Health check endpoint (not logged)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +72,7 @@ func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map
 		_, _ = w.Write([]byte(`{"status":"healthy"}`))
 	})
 	// Catch-all for all other paths (passthrough)
-	mux.HandleFunc("/", httplogger.LogFunc(passthrough(httpCli, target, logger)))
+	mux.HandleFunc("/", httplogger.LogFunc(passthroughHandler(httpCli, target, logger)))
 	return mux
 }
 
@@ -121,10 +119,11 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
 	logger := slog.New(newLogHandler(logs, logLevel))
-	// Warn if COMPLETE log level is enabled
-	if cfg.LogLevel == COMPLETE_LEVEL {
-		logger.Warn(fmt.Sprintf("COMPLETE log level enabled - request and response bodies up to %d KiB will be logged, including potentially sensitive data",
-			maxLoggedBodyBytes/1024),
+	// Warn if COMPLETE log level is enabled: the level is parsed as everywhere else, so every
+	// accepted spelling of it warns.
+	if logLevel == COMPLETE {
+		logger.Warn("COMPLETE log level enabled - original request, rewritten request and response bodies up to 64 KiB will be logged, including potentially sensitive data",
+			slog.Int("max_logged_body_bytes", maxLoggedBodyBytes),
 			slog.String("log_level", cfg.LogLevel),
 		)
 	}
@@ -142,18 +141,11 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to build the HTTP client: %w", err)
 	}
-	// Intentionally no ReadTimeout/WriteTimeout: LLM inference duration is client-dependent.
-	// Client disconnect cancels the request context, which propagates to the upstream.
-	server := &http.Server{
-		Addr: fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
-		Handler: newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger,
-			logger, &modifiedRequests),
-		// net/http would otherwise print its errors through the log package, outside the logs
-		ErrorLog: log.New(&errorLog{logger: logger}, "", 0),
-	}
+	server := newServer(newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger,
+		logger, &modifiedRequests), cfg, logger)
 	// Listening is the last step of the startup: a port already taken fails it here, before
 	// anything tells systemd the proxy is ready.
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port))
+	listener, err := net.Listen("tcp", listenAddress(cfg.Listen, cfg.Port))
 	if err != nil {
 		return fmt.Errorf("failed to start the HTTP server: %w", err)
 	}
@@ -171,7 +163,29 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests)
+	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests, statusInterval)
+}
+
+// listenAddress returns the address the proxy listens on: the host and port of the configuration,
+// with an IPv6 host between brackets.
+func listenAddress(listen string, port int) string {
+	return net.JoinHostPort(listen, strconv.Itoa(port))
+}
+
+// newServer returns the HTTP server of the proxy serving handler on the configured address. It
+// bounds how long a client may take to send the headers of a request and how long an idle
+// connection is kept, and leaves the read and the write of a request unbounded: LLM inference
+// duration is client-dependent, and a client disconnect cancels the request context, which
+// propagates to the upstream.
+func newServer(handler http.Handler, cfg Config, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Addr:              listenAddress(cfg.Listen, cfg.Port),
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// net/http would otherwise print its errors through the log package, outside the logs
+		ErrorLog: log.New(&errorLog{logger: logger}, "", 0),
+	}
 }
 
 // serve serves the proxy on listener until ctx is done. It returns early if serving fails, the
@@ -179,9 +193,9 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 // Started by systemd with Type=notify, it tells it the proxy is ready once the server accepts, its
 // status while serving (see runStatus), and stopping before the in-flight requests are drained: the
 // listener is closed at once, and Shutdown gets stopTimeout to let the requests under way end
-// before the remaining connections are cut.
+// before the remaining connections are cut. interval is how often runStatus renders the status line.
 func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, notifier notifier, server *http.Server,
-	httplogger *httplog.Logger, modifiedRequests *atomic.Int64) error {
+	httplogger *httplog.Logger, modifiedRequests *atomic.Int64, interval time.Duration) error {
 	served := make(chan error, 1)
 	go func() {
 		served <- server.Serve(listener)
@@ -198,6 +212,7 @@ func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, noti
 		runStatus(statusCtx, logger, notifier, listener.Addr().String(),
 			func() uint64 { return httplogger.TotalRequests() },
 			func() int64 { return modifiedRequests.Load() },
+			interval,
 		)
 	}()
 	defer func() {
@@ -223,18 +238,18 @@ func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, noti
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		logger.Error("failed to shutdown HTTP server properly", "err", err)
+		logger.Error("failed to shutdown HTTP server properly", "error", err)
 		_ = server.Close()
 	}
 	return nil
 }
 
 // runStatus tells systemd the status line of the proxy serving at address, now then every
-// statusInterval, until ctx is done. requests and modified give the counts the line shows, once
+// interval, until ctx is done. requests and modified give the counts the line shows, once
 // serving: the line is sent only when it changed since it was last told, and a failure to tell it
 // is logged once, until a notification succeeds again.
 func runStatus(ctx context.Context, logger *slog.Logger, notifier notifier, address string,
-	requests func() uint64, modified func() int64) {
+	requests func() uint64, modified func() int64, interval time.Duration) {
 	line := func() string {
 		return fmt.Sprintf("serving on %s · %d requests served · %d modified",
 			address, requests(), modified())
@@ -254,7 +269,7 @@ func runStatus(ctx context.Context, logger *slog.Logger, notifier notifier, addr
 		}
 		sent, failing = status, false
 	}
-	ticker := time.NewTicker(statusInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		tell()

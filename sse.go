@@ -8,9 +8,10 @@ import (
 )
 
 // streamResponse relays a streaming backend response event by event, passing every event
-// through rewrite. Note: no explicit Flush() call is needed here — the httplog middleware
-// wraps the ResponseWriter and auto-flushes on every Write() when Content-Type is a
-// streamable type (e.g. text/event-stream).
+// through rewrite. An event ends at its blank line, of LF or of CRLF. Note: no explicit
+// Flush() call is needed here — the httplog middleware wraps the ResponseWriter and
+// auto-flushes on every Write() when Content-Type is a streamable type (e.g.
+// text/event-stream).
 func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite func([]byte) []byte) error {
 	buf := make([]byte, 0, 4096)
 	temp := make([]byte, 4096)
@@ -29,15 +30,15 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 			return fmt.Errorf("SSE buffer exceeded maximum size (%d bytes)", maxSSEEventSize)
 		}
 
-		// Process complete SSE events (separated by double newline)
+		// Process complete SSE events (separated by a blank line, LF or CRLF)
 		for {
-			idx := bytes.Index(buf, []byte("\n\n"))
-			if idx == -1 {
+			end := sseEventEnd(buf)
+			if end == 0 {
 				break // Need more data
 			}
 
-			event := buf[:idx+2] // Include the \n\n
-			buf = buf[idx+2:]
+			event := buf[:end] // Include the blank line
+			buf = buf[end:]
 
 			if _, werr := w.Write(rewrite(event)); werr != nil {
 				return werr
@@ -61,6 +62,24 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 	}
 }
 
+// sseEventEnd returns the index just past the blank line that ends the first complete event
+// of buf, 0 when buf holds no complete event. A backend delimits an event's lines with LF or
+// CRLF, and its blank line follows that choice: either is accepted.
+func sseEventEnd(buf []byte) int {
+	lf := bytes.Index(buf, []byte("\n\n"))
+	crlf := bytes.Index(buf, []byte("\r\n\r\n"))
+	switch {
+	case lf < 0 && crlf < 0:
+		return 0
+	case lf < 0:
+		return crlf + 4
+	case crlf < 0 || lf < crlf:
+		return lf + 2
+	default:
+		return crlf + 4
+	}
+}
+
 // rewriteSSEEvent rewrites the payload of every SSE data line of an event that rewrite
 // accepts. All other lines — event names, comments, blank separators, [DONE] and payloads
 // rewrite declines — are relayed byte for byte, the line terminators included, and an
@@ -68,9 +87,9 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 // as "data: " followed by the JSON text rewrite returned.
 func rewriteSSEEvent(event []byte, rewrite func(payload []byte) ([]byte, bool)) []byte {
 	// Trim the line terminators for processing and put the very same bytes back at the
-	// end: an event the backend terminated with a blank line keeps its LF bytes, and a
-	// trailing fragment the backend left unterminated stays unterminated.
-	trimmed := bytes.TrimRight(event, "\n")
+	// end: an event the backend terminated with a blank line keeps its LF or CRLF bytes,
+	// and a trailing fragment the backend left unterminated stays unterminated.
+	trimmed := bytes.TrimRight(event, "\r\n")
 	terminator := event[len(trimmed):]
 	var lines [][]byte
 	for line := range bytes.SplitSeq(trimmed, []byte("\n")) {
@@ -79,6 +98,12 @@ func rewriteSSEEvent(event []byte, rewrite func(payload []byte) ([]byte, bool)) 
 
 	modified := false
 	for i, line := range lines {
+		// A line of a CRLF event ends with \r, which is not part of what the line says: the
+		// rewritten line keeps it as its own ending.
+		var ending []byte
+		if bytes.HasSuffix(line, []byte("\r")) {
+			line, ending = line[:len(line)-1], []byte("\r")
+		}
 		if !bytes.HasPrefix(line, []byte("data: ")) {
 			continue
 		}
@@ -90,7 +115,7 @@ func rewriteSSEEvent(event []byte, rewrite func(payload []byte) ([]byte, bool)) 
 		if !accepted {
 			continue
 		}
-		lines[i] = append([]byte("data: "), rewritten...)
+		lines[i] = append(append([]byte("data: "), rewritten...), ending...)
 		modified = true
 	}
 

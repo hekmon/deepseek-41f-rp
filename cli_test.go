@@ -85,6 +85,7 @@ func TestCommand(t *testing.T) {
 					"--version",
 					"the IP address to listen on",
 					"the name of the model the backend serves",
+					"an http(s) URL with an optional base path",
 					"print the version",
 				} {
 					if !strings.Contains(help, want) {
@@ -169,6 +170,35 @@ func TestCommand(t *testing.T) {
 		_, err := loadConfig([]string{"--served-model", "one", "--served-model", "two"}, noEnv)
 		if err == nil || !strings.Contains(err.Error(), "can't duplicate this flag") {
 			t.Errorf("want the repeated flag refused, got %v", err)
+		}
+	})
+
+	// Every flag of the command line is given once: a second spelling of any of them is
+	// refused rather than the last value silently winning.
+	t.Run("every flag given twice is refused", func(t *testing.T) {
+		service := []string{"--served-model", "deepseek-ai/DeepSeek-V4.1-Flash"}
+		for _, tt := range []struct {
+			flag  string
+			value string
+		}{
+			{flag: "listen", value: "127.0.0.1"},
+			{flag: "port", value: "9100"},
+			{flag: "target", value: "http://backend.test:8000"},
+			{flag: "loglevel", value: "DEBUG"},
+			{flag: "served-model", value: "deepseek-ai/DeepSeek-V4.1-Flash"},
+			{flag: "virtual-model-prefix", value: "deepseek41f"},
+			{flag: "enable-extended-models", value: "true"},
+			{flag: "enforce-sampling-params", value: "true"},
+			{flag: "chat-reasoning-effort", value: "true"},
+		} {
+			t.Run(tt.flag, func(t *testing.T) {
+				args := append(append([]string{}, service...),
+					"--"+tt.flag, tt.value, "--"+tt.flag, tt.value)
+				_, err := loadConfig(args, noEnv)
+				if err == nil || !strings.Contains(err.Error(), "can't duplicate this flag") {
+					t.Errorf("want the repeated flag refused, got %v", err)
+				}
+			})
 		}
 	})
 

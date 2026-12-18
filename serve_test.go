@@ -43,7 +43,7 @@ func TestServeLifecycle(t *testing.T) {
 	served := make(chan error, 1)
 	go func() {
 		served <- serve(ctx, testLogger(), listener, notify, server,
-			httplog.New(testLogger(), &httplog.Config{}), &modified)
+			httplog.New(testLogger(), &httplog.Config{}), &modified, statusInterval)
 	}()
 	if state := next(15*time.Second, "READY"); state != "READY=1" {
 		t.Fatalf("expected READY=1, got %q", state)
@@ -107,9 +107,7 @@ func TestServeLifecycle(t *testing.T) {
 // once, unchanged lines are not sent again, a changed count is told, and a failure to tell is
 // logged once, until a notification succeeds again.
 func TestStatusNotifications(t *testing.T) {
-	interval := statusInterval
-	statusInterval = 20 * time.Millisecond
-	t.Cleanup(func() { statusInterval = interval })
+	const interval = 20 * time.Millisecond
 
 	next := notifySocket(t)
 	notify := takeNotifySocket()
@@ -120,7 +118,7 @@ func TestStatusNotifications(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runStatus(ctx, testLogger(), notify, address, requests.Load, modified.Load)
+		runStatus(ctx, testLogger(), notify, address, requests.Load, modified.Load, interval)
 	}()
 	defer func() {
 		cancel()
@@ -131,7 +129,7 @@ func TestStatusNotifications(t *testing.T) {
 		t.Fatalf("expected the first status line, got %q", state)
 	}
 	// several ticks with unchanged counts tell nothing
-	if dup := next(10*statusInterval, "STATUS="); dup != "" {
+	if dup := next(10*interval, "STATUS="); dup != "" {
 		t.Errorf("expected no status while the counts are unchanged, got %q", dup)
 	}
 	// a changed count is told
@@ -143,7 +141,7 @@ func TestStatusNotifications(t *testing.T) {
 	if state := next(5*time.Second, "STATUS="); state != "STATUS=serving on 127.0.0.1:9000 · 3 requests served · 2 modified" {
 		t.Errorf("expected the new modified count, got %q", state)
 	}
-	if dup := next(10*statusInterval, "STATUS="); dup != "" {
+	if dup := next(10*interval, "STATUS="); dup != "" {
 		t.Errorf("expected no status while the counts are unchanged, got %q", dup)
 	}
 
@@ -154,12 +152,164 @@ func TestStatusNotifications(t *testing.T) {
 	failingDone := make(chan struct{})
 	go func() {
 		defer close(failingDone)
-		runStatus(failingCtx, slog.New(slog.NewTextHandler(logs, nil)), unreachable, address, requests.Load, modified.Load)
+		runStatus(failingCtx, slog.New(slog.NewTextHandler(logs, nil)), unreachable, address,
+			requests.Load, modified.Load, interval)
 	}()
-	time.Sleep(10 * statusInterval)
+	time.Sleep(10 * interval)
 	stopFailing()
 	<-failingDone
 	if got := strings.Count(logs.String(), "failed to tell systemd the status of the proxy"); got != 1 {
 		t.Errorf("expected the failure logged once, got %d lines:\n%s", got, logs)
+	}
+}
+
+// occupiedPort returns a port a listener already holds, so binding it fails.
+func occupiedPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// startedConfig is a configuration the proxy of a test starts with: the documented defaults
+// but a listen address and a port of its own.
+func startedConfig(port int) Config {
+	return Config{
+		Listen:             "127.0.0.1",
+		Port:               port,
+		Target:             "http://127.0.0.1:8000",
+		LogLevel:           "INFO",
+		ServedModelName:    testServedModel,
+		VirtualModelPrefix: testPrefix,
+	}
+}
+
+// TestRunProxyBindFailure guards the startup of the proxy: when the port it must listen on is
+// taken, it fails before anything tells systemd it is ready.
+func TestRunProxyBindFailure(t *testing.T) {
+	next := notifySocket(t)
+	logs := &syncBuffer{}
+	err := runProxy(context.Background(), logs, startedConfig(occupiedPort(t)))
+	if err == nil {
+		t.Fatal("runProxy: want the startup to fail on the bound port, got no error")
+	}
+	if !strings.Contains(err.Error(), "failed to start the HTTP server") {
+		t.Errorf("runProxy: want the bind failure, got %v", err)
+	}
+	for _, state := range []string{"READY=1", "STOPPING=1"} {
+		if told := next(200*time.Millisecond, state); told != "" {
+			t.Errorf("systemd was told %q by a proxy that never listened", told)
+		}
+	}
+}
+
+// TestServeReportsModifiedRequests guards the counts the status line of the serving proxy
+// reports: the requests logged and the requests rewritten are those of the proxy it serves,
+// read from the counter the handlers count into.
+func TestServeReportsModifiedRequests(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	next := notifySocket(t)
+	backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+	proxy := newTestProxy(t, testConfig(), backend)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	server := &http.Server{
+		Handler: newServeMux(proxy.httpCli, proxy.target, proxy.cfg, proxy.profiles, proxy.virtualModels,
+			proxy.httplogger, proxy.logger, proxy.modifiedRequests),
+		ErrorLog: log.New(&errorLog{logger: testLogger()}, "", 0),
+	}
+	notify := takeNotifySocket()
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() {
+		served <- serve(ctx, testLogger(), listener, notify, server, proxy.httplogger,
+			proxy.modifiedRequests, interval)
+	}()
+	if state := next(15*time.Second, "READY"); state != "READY=1" {
+		t.Fatalf("expected READY=1, got %q", state)
+	}
+	defer func() {
+		cancel()
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Errorf("serve: want a clean end, got %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("serve: want it to return")
+		}
+	}()
+
+	// One accepted request of a route that rewrites it counts, the one the status line then
+	// reports.
+	client := &http.Client{Transport: &http.Transport{}}
+	resp, err := client.Post("http://"+listener.Addr().String()+"/v1/chat/completions",
+		"application/json", strings.NewReader(`{"model":"`+testPrefix+`","messages":[]}`))
+	if err != nil {
+		t.Fatalf("post to the proxy: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: want 200, got %d", resp.StatusCode)
+	}
+	if got := proxy.modifiedRequests.Load(); got != 1 {
+		t.Errorf("modified requests: want 1, got %d", got)
+	}
+	if state := next(5*time.Second, "1 modified"); !strings.Contains(state, "1 requests served · 1 modified") {
+		t.Errorf("status: want the counts of the proxy, got %q", state)
+	}
+}
+
+// TestListenAddress guards the address the proxy listens on: an IPv6 host is bracketed, and a
+// host without a colon is left as it is.
+func TestListenAddress(t *testing.T) {
+	for _, tt := range []struct {
+		listen string
+		port   int
+		want   string
+	}{
+		{listen: "0.0.0.0", port: 9000, want: "0.0.0.0:9000"},
+		{listen: "127.0.0.1", port: 8080, want: "127.0.0.1:8080"},
+		{listen: "::1", port: 9000, want: "[::1]:9000"},
+		{listen: "::", port: 9000, want: "[::]:9000"},
+		{listen: "fe80::1", port: 65535, want: "[fe80::1]:65535"},
+	} {
+		t.Run(tt.listen, func(t *testing.T) {
+			if got := listenAddress(tt.listen, tt.port); got != tt.want {
+				t.Errorf("listenAddress(%q, %d): want %q, got %q", tt.listen, tt.port, tt.want, got)
+			}
+		})
+	}
+}
+
+// TestNewServer guards the HTTP server of the proxy: it bounds the time a client has to send
+// the headers of a request and the time an idle connection is kept, and leaves the read and
+// the write of a request unbounded, as LLM inference duration is client-dependent.
+func TestNewServer(t *testing.T) {
+	cfg := startedConfig(9000)
+	server := newServer(http.NotFoundHandler(), cfg, testLogger())
+	if server.Addr != "127.0.0.1:9000" {
+		t.Errorf("addr: want 127.0.0.1:9000, got %q", server.Addr)
+	}
+	if server.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("ReadHeaderTimeout: want 10s, got %v", server.ReadHeaderTimeout)
+	}
+	if server.IdleTimeout != 120*time.Second {
+		t.Errorf("IdleTimeout: want 120s, got %v", server.IdleTimeout)
+	}
+	if server.ReadTimeout != 0 {
+		t.Errorf("ReadTimeout: want it unset, got %v", server.ReadTimeout)
+	}
+	if server.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout: want it unset, got %v", server.WriteTimeout)
+	}
+	if server.ErrorLog == nil {
+		t.Error("ErrorLog: want the logs of the proxy, got none")
 	}
 }

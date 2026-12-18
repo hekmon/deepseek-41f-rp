@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -120,9 +122,9 @@ func TestLogsOutsideJournal(t *testing.T) {
 	}
 }
 
-// TestCompleteBodyDump guards the body dumps of the COMPLETE log level: the request and response
-// bodies up to maxLoggedBodyBytes are logged, a larger body is skipped with its size while the
-// request is served as usual, and no body reaches the logs at a lower level.
+// TestCompleteBodyDump guards the body dumps of the COMPLETE log level: the request and
+// response bodies up to maxLoggedBodyBytes are logged, a larger body is served as usual with
+// none of its bytes in the logs, and no body reaches the logs at a lower level.
 func TestCompleteBodyDump(t *testing.T) {
 	// The markers carry no quote nor newline, so they survive the quoting of a text line.
 	const (
@@ -165,27 +167,20 @@ func TestCompleteBodyDump(t *testing.T) {
 		if read != len(smallRequest) {
 			t.Errorf("expected the handler to read the whole request, read %d of %d bytes", read, len(smallRequest))
 		}
-		for _, want := range []string{
-			"msg=\"HTTP request body\"", requestMarker,
-			"msg=\"HTTP response\"", responseMarker,
-		} {
+		for _, want := range []string{requestMarker, responseMarker} {
 			if !strings.Contains(logs, want) {
 				t.Errorf("expected %q in the logs, got:\n%s", want, logs)
 			}
 		}
 	})
 
-	t.Run("a body over the cap is skipped, not dumped", func(t *testing.T) {
+	t.Run("a body over the cap is served, and its bytes stay out of the logs", func(t *testing.T) {
 		logs, status, read := dump(t, COMPLETE, largeRequest, largeResponse)
 		if status != http.StatusOK {
 			t.Errorf("expected the request served, got status %d", status)
 		}
 		if read != len(largeRequest) {
 			t.Errorf("expected the handler to read the whole request, read %d of %d bytes", read, len(largeRequest))
-		}
-		skipped := fmt.Sprintf("body exceeds max debug size of %d", maxLoggedBodyBytes)
-		if got := strings.Count(logs, skipped); got != 2 {
-			t.Errorf("expected the request and the response both skipped past the cap, got %d lines:\n%s", got, logs)
 		}
 		for _, unwanted := range []string{requestMarker, responseMarker} {
 			if strings.Contains(logs, unwanted) {
@@ -199,14 +194,250 @@ func TestCompleteBodyDump(t *testing.T) {
 		if status != http.StatusOK || read != len(smallRequest) {
 			t.Errorf("expected the request served, got status %d and %d bytes read", status, read)
 		}
-		if !strings.Contains(logs, "msg=\"HTTP request handled\"") {
-			t.Errorf("expected the request still logged, got:\n%s", logs)
+		if strings.TrimSpace(logs) == "" {
+			t.Error("expected the request logged, got no line at all")
 		}
 		for _, unwanted := range []string{requestMarker, responseMarker} {
 			if strings.Contains(logs, unwanted) {
 				t.Errorf("expected %q left out of the logs, got:\n%s", unwanted, logs)
 			}
 		}
+	})
+}
+
+// TestRewrittenRequestBodyLog guards the rewritten request body the four mutating routes log:
+// no body at DEBUG, the body itself at COMPLETE up to maxLoggedBodyBytes, and only its size
+// beyond that.
+func TestRewrittenRequestBodyLog(t *testing.T) {
+	// The marker carries no quote nor newline, so it survives the quoting of a text line.
+	const marker = "a conversation only the rewritten body dump may show"
+	// padding pushes the rewritten body past the cap
+	padding := strings.Repeat("x", maxLoggedBodyBytes+1)
+	requests := map[string]func(padding string) string{
+		"chat completions": func(padding string) string {
+			return `{"model":"` + testPrefix + `","messages":[{"role":"user","content":"` + marker + padding + `"}]}`
+		},
+		"responses": func(padding string) string {
+			return `{"model":"` + testPrefix + `","input":"` + marker + padding + `"}`
+		},
+		"completions": func(padding string) string {
+			return `{"model":"` + testPrefix + `","prompt":"` + marker + padding + `"}`
+		},
+		"tokenize": func(padding string) string {
+			return `{"model":"` + testPrefix + `","messages":[{"role":"user","content":"` + marker + padding + `"}]}`
+		},
+	}
+
+	for _, route := range jsonRoutes() {
+		body := requests[route.name]
+		drive := func(t *testing.T, level slog.Level, padding string) string {
+			t.Helper()
+			logs := &syncBuffer{}
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`).logsTo(logs, level)
+			rec := proxy.postRaw(t, route.handler(proxy), route.path, body(padding))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			return logs.String()
+		}
+
+		t.Run(route.name+"/DEBUG logs no body", func(t *testing.T) {
+			logs := drive(t, slog.LevelDebug, "")
+			if strings.Contains(logs, marker) {
+				t.Errorf("logs at DEBUG: want no body, got:\n%s", logs)
+			}
+			if strings.Contains(logs, "rewritten request body") {
+				t.Errorf("logs at DEBUG: want no rewritten body line, got:\n%s", logs)
+			}
+		})
+
+		t.Run(route.name+"/COMPLETE logs the body within the cap", func(t *testing.T) {
+			logs := drive(t, COMPLETE, "")
+			for _, want := range []string{"level=DEBUG-4", `msg="rewritten request body"`, marker} {
+				if !strings.Contains(logs, want) {
+					t.Errorf("logs at COMPLETE: want %q, got:\n%s", want, logs)
+				}
+			}
+		})
+
+		t.Run(route.name+"/COMPLETE logs no body over the cap", func(t *testing.T) {
+			logs := drive(t, COMPLETE, padding)
+			if strings.Contains(logs, marker) {
+				t.Errorf("logs at COMPLETE over the cap: want none of the body, got:\n%s", logs)
+			}
+			for _, want := range []string{
+				`msg="rewritten request body skipped"`,
+				"max_logged_body_bytes=" + strconv.Itoa(maxLoggedBodyBytes),
+			} {
+				if !strings.Contains(logs, want) {
+					t.Errorf("logs at COMPLETE over the cap: want %q, got:\n%s", want, logs)
+				}
+			}
+		})
+	}
+}
+
+// TestCompleteLogLevelWarning guards the warning the proxy logs at startup when the COMPLETE log
+// level is enabled: every spelling the level parses from warns, and no other level does.
+func TestCompleteLogLevelWarning(t *testing.T) {
+	for _, tt := range []struct {
+		level string
+		warns bool
+	}{
+		{level: "COMPLETE", warns: true},
+		{level: "complete", warns: true},
+		{level: "Complete", warns: true},
+		{level: "DEBUG", warns: false},
+		{level: "INFO", warns: false},
+		{level: "WARN", warns: false},
+		{level: "ERROR", warns: false},
+		{level: "info", warns: false},
+		{level: "unknown", warns: false},
+	} {
+		t.Run(tt.level, func(t *testing.T) {
+			logs := &syncBuffer{}
+			cfg := testConfig()
+			cfg.Listen = "127.0.0.1"
+			// a port another listener holds: the startup fails at the bind, after the warning
+			cfg.Port = occupiedPort(t)
+			cfg.Target = "http://127.0.0.1:8000"
+			cfg.LogLevel = tt.level
+			if err := runProxy(context.Background(), logs, cfg); err == nil {
+				t.Fatal("runProxy: want the startup to fail on the bound port, got no error")
+			}
+			if got := strings.Contains(logs.String(), "COMPLETE log level enabled"); got != tt.warns {
+				t.Errorf("COMPLETE warning: want %v, got %v in:\n%s", tt.warns, got, logs)
+			}
+			if !tt.warns {
+				return
+			}
+			for _, want := range []string{
+				"original request, rewritten request and response bodies up to 64 KiB",
+				"log_level=" + tt.level,
+				"max_logged_body_bytes=" + strconv.Itoa(maxLoggedBodyBytes),
+			} {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the warning: want %q in:\n%s", want, logs)
+				}
+			}
+		})
+	}
+}
+
+// TestHandlerLogEvents guards the lines the handlers write: the message, the level and the
+// fields a reader of the logs acts on.
+func TestHandlerLogEvents(t *testing.T) {
+	// hasLine fails unless one line of the logs carries every part wanted.
+	hasLine := func(t *testing.T, logs *syncBuffer, parts ...string) {
+		t.Helper()
+		for line := range strings.SplitSeq(logs.String(), "\n") {
+			missing := false
+			for _, part := range parts {
+				if !strings.Contains(line, part) {
+					missing = true
+					break
+				}
+			}
+			if !missing {
+				return
+			}
+		}
+		t.Errorf("logs: want a line with %v, got:\n%s", parts, logs)
+	}
+	loggingProxy := func(t *testing.T, respond func(http.ResponseWriter)) (*testProxy, *syncBuffer) {
+		t.Helper()
+		logs := &syncBuffer{}
+		return newTestProxy(t, testConfig(), newTestBackend(t, respond)).logsTo(logs, slog.LevelDebug), logs
+	}
+
+	t.Run("chat completions", func(t *testing.T) {
+		responseBody := `{"id":"1","model":"` + testServedModel + `"}`
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, responseBody, nil))
+		rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+			map[string]any{"model": testPrefix, "messages": []any{}})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=INFO", `msg="model matched"`,
+			"virtual_model="+testPrefix, "served_model="+testServedModel, "stream=false")
+		hasLine(t, logs, "level=DEBUG", `msg="applied sampling default"`,
+			"member=temperature", "old_value=<nil>", "new_value=1")
+		hasLine(t, logs, "level=DEBUG", `msg="applied sampling default"`,
+			"member=top_p", "old_value=<nil>", "new_value=1")
+		hasLine(t, logs, "level=DEBUG", `msg="fixing model name in response"`,
+			"original="+testServedModel, "replacement="+testPrefix)
+	})
+
+	t.Run("chat completions streaming", func(t *testing.T) {
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+		rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+			map[string]any{"model": testPrefix, "messages": []any{}, "stream": true})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=INFO", `msg="model matched"`,
+			"virtual_model="+testPrefix, "served_model="+testServedModel, "stream=true")
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+		rec := proxy.post(t, proxy.responses(), "/v1/responses",
+			map[string]any{"model": testPrefix + "-thinking-low", "input": "hello"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=INFO", `msg="model matched"`,
+			"virtual_model="+testPrefix+"-thinking-low", "served_model="+testServedModel, "stream=false")
+		hasLine(t, logs, "level=DEBUG", `msg="applied sampling default"`, "member=temperature")
+	})
+
+	t.Run("completions", func(t *testing.T) {
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+		rec := proxy.post(t, proxy.completions(), "/v1/completions",
+			map[string]any{"model": testPrefix + "-instruct", "prompt": "hello"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=INFO", `msg="legacy completions model matched"`,
+			"virtual_model="+testPrefix+"-instruct", "served_model="+testServedModel)
+		// no sampling member is set on this route
+		if strings.Contains(logs.String(), "applied sampling default") {
+			t.Errorf("logs: want no sampling default on /v1/completions, got:\n%s", logs)
+		}
+	})
+
+	t.Run("tokenize", func(t *testing.T) {
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"count":1}`, nil))
+		if rec := proxy.post(t, proxy.tokenize(), "/tokenize",
+			map[string]any{"prompt": "hello"}); rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=DEBUG",
+			`msg="tokenize request received without a model name, naming the served model"`,
+			"served_model="+testServedModel)
+
+		proxy, logs = loggingProxy(t, jsonResponder(http.StatusOK, `{"count":1}`, nil))
+		if rec := proxy.post(t, proxy.tokenize(), "/tokenize",
+			map[string]any{"model": testPrefix, "messages": []any{}}); rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=DEBUG",
+			`msg="tokenize request received with a valid virtual model name"`,
+			"virtual_model="+testPrefix, "served_model="+testServedModel)
+	})
+
+	t.Run("a streaming event rewrite", func(t *testing.T) {
+		events := []string{"data: " + marshalJSONNoTest(map[string]any{
+			"model": testServedModel, "id": "chunk-1",
+		}) + "\n\n"}
+		proxy, logs := loggingProxy(t, sseResponder(events...))
+		rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+			map[string]any{"model": testPrefix, "messages": []any{}, "stream": true})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=DEBUG", `msg="fixing model name in streaming event"`,
+			"original="+testServedModel, "replacement="+testPrefix)
 	})
 }
 

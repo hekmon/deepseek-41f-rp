@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,62 @@ const (
 	testPrefix      = "deepseek41f"
 )
 
+// testLogger is a logger no test reads the output of.
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// testLadder mirrors the numbered reasoning effort ladder.
+var testLadder = []struct {
+	Label string
+	Value float64
+}{
+	{Label: "minimal", Value: 18},
+	{Label: "low", Value: 27},
+	{Label: "medium", Value: 50},
+	{Label: "high", Value: 61},
+	{Label: "xhigh", Value: 84},
+	{Label: "max", Value: 100},
+}
+
+// envLookup returns a lookup function over a fixed environment, so a config test never
+// reads the process environment.
+func envLookup(env map[string]string) func(string) (string, bool) {
+	return func(name string) (string, bool) {
+		value, exists := env[name]
+		return value, exists
+	}
+}
+
+// noEnv is an environment in which no variable is set.
+var noEnv = envLookup(nil)
+
+// modelsBody builds the backend model list body a /v1/models answer carries, from its entries.
+func modelsBody(data ...any) string {
+	entries := make([]any, 0, len(data))
+	entries = append(entries, data...)
+	return marshalJSONNoTest(map[string]any{
+		"object": "list",
+		"data":   entries,
+	})
+}
+
+// servedModelEntry returns a backend model entry for the served model.
+func servedModelEntry() map[string]any {
+	return map[string]any{
+		"id":            testServedModel,
+		"object":        "model",
+		"created":       float64(1700000000),
+		"max_model_len": float64(163840),
+		"owned_by":      "vllm",
+		"root":          "/models/served",
+		"parent":        nil,
+		"permission": []any{
+			map[string]any{"id": "modelperm-1", "allow_create_engine": false, "is_scaling": false},
+		},
+	}
+}
+
 // recordedRequest is one request a fake backend received.
 type recordedRequest struct {
 	Method string
@@ -29,8 +86,10 @@ type recordedRequest struct {
 	// included, which is what the client sent.
 	EscapedPath string
 	Query       string
-	Header      http.Header
-	Body        []byte
+	// Host is the Host header of the request as the backend received it.
+	Host   string
+	Header http.Header
+	Body   []byte
 	// BodyLength is how many bytes the backend read from the request body. A backend built
 	// by newDiscardBackend keeps no body bytes, only this length.
 	BodyLength int
@@ -71,6 +130,7 @@ func newRecordingBackend(t *testing.T, respond func(w http.ResponseWriter), keep
 			Path:        r.URL.Path,
 			EscapedPath: r.URL.EscapedPath(),
 			Query:       r.URL.RawQuery,
+			Host:        r.Host,
 			Header:      r.Header.Clone(),
 		}
 		if keepBody {
@@ -159,7 +219,8 @@ func testConfig() Config {
 	}
 }
 
-// testProxy wires the proxy handlers to a fake backend.
+// testProxy wires the proxy handlers to a fake backend, with the logger, the request logger,
+// the modified-request counter and the body limit the server hands them.
 type testProxy struct {
 	cfg      Config
 	profiles map[string]ModelProfile
@@ -171,6 +232,12 @@ type testProxy struct {
 	httpCli          *http.Client
 	target           *url.URL
 	backend          *testBackend
+	// logger is the logger of the handlers, and httplogger the request logger of the
+	// routing table, built from it as the server builds it.
+	logger     *slog.Logger
+	httplogger *httplog.Logger
+	// bodyLimit is the largest request body the JSON POST routes read.
+	bodyLimit int64
 }
 
 func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
@@ -179,16 +246,7 @@ func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
 	if err != nil {
 		t.Fatalf("parse the fake backend URL: %v", err)
 	}
-	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
-	return &testProxy{
-		cfg:              cfg,
-		profiles:         buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
-		virtualModels:    virtualModels,
-		modifiedRequests: new(atomic.Int64),
-		httpCli:          backend.server.Client(),
-		target:           target,
-		backend:          backend,
-	}
+	return newProxyFor(t, cfg, backend.server.Client(), target, backend)
 }
 
 // newJSONProxy is a testProxy whose backend answers every request with that JSON body.
@@ -197,31 +255,71 @@ func newJSONProxy(t *testing.T, cfg Config, status int, body string) *testProxy 
 	return newTestProxy(t, cfg, newTestBackend(t, jsonResponder(status, body, nil)))
 }
 
+// newClientProxy builds a proxy over a chosen backend client and target, so a test can make
+// the backend unreachable or unreadable without a server. Such a proxy has no backend server
+// and records no request.
+func newClientProxy(t *testing.T, cfg Config, client *http.Client, rawTarget string) *testProxy {
+	t.Helper()
+	target, err := url.Parse(rawTarget)
+	if err != nil {
+		t.Fatalf("parse the fake backend URL: %v", err)
+	}
+	return newProxyFor(t, cfg, client, target, nil)
+}
+
+// newProxyFor builds a proxy over a backend client and target, deriving the ordered virtual
+// models once as the server does.
+func newProxyFor(t *testing.T, cfg Config, client *http.Client, target *url.URL, backend *testBackend) *testProxy {
+	t.Helper()
+	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	proxy := &testProxy{
+		cfg:              cfg,
+		profiles:         buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
+		virtualModels:    virtualModels,
+		modifiedRequests: new(atomic.Int64),
+		httpCli:          client,
+		target:           target,
+		backend:          backend,
+		logger:           testLogger(),
+		bodyLimit:        maxRequestBodySize,
+	}
+	proxy.httplogger = newHTTPLogger(proxy.logger)
+	return proxy
+}
+
+// logsTo points the handlers and the routing table of the proxy at logs, from level on, and
+// returns the proxy.
+func (p *testProxy) logsTo(logs io.Writer, level slog.Level) *testProxy {
+	p.logger = slog.New(newLogHandler(logs, level))
+	p.httplogger = newHTTPLogger(p.logger)
+	return p
+}
+
 func (p *testProxy) chat() http.HandlerFunc {
-	return chatCompletions(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
+	return chatCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
 }
 
 func (p *testProxy) responses() http.HandlerFunc {
-	return responses(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
+	return responsesHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
 }
 
 func (p *testProxy) completions() http.HandlerFunc {
-	return legacyCompletions(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
+	return legacyCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
 }
 
 func (p *testProxy) tokenize() http.HandlerFunc {
-	return tokenize(p.httpCli, p.target, p.cfg, p.profiles, testLogger(), p.modifiedRequests)
+	return tokenizeHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
 }
 
 func (p *testProxy) models() http.HandlerFunc {
-	return models(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, testLogger())
+	return modelsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.logger)
 }
 
-// mux returns the proxy routing table exactly as the server installs it.
+// mux returns the proxy routing table exactly as the server installs it, behind the request
+// logger the server installs.
 func (p *testProxy) mux() *http.ServeMux {
-	httplogger := httplog.New(testLogger(), &httplog.Config{})
-	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, httplogger,
-		testLogger(), p.modifiedRequests)
+	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.httplogger,
+		p.logger, p.modifiedRequests)
 }
 
 // send runs one request through a handler and returns the recorder.
@@ -299,8 +397,8 @@ func (p *testProxy) assertBackendRequestCount(t *testing.T, want int) {
 	}
 }
 
-// kwarg returns the chat_template_kwargs object of a backend request body.
-func kwarg(t *testing.T, body map[string]any) map[string]any {
+// chatTemplateKwargsOf returns the chat_template_kwargs object of a backend request body.
+func chatTemplateKwargsOf(t *testing.T, body map[string]any) map[string]any {
 	t.Helper()
 	kwargs, isObject := body["chat_template_kwargs"].(map[string]any)
 	if !isObject {
