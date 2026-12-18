@@ -12,19 +12,20 @@ import (
 
 // requireVirtualModel returns the virtual model the request names. It answers the client
 // with HTTP 400 and reports false when the model member is missing, is not a JSON string,
-// or is not a virtual model.
+// or is not a virtual model: a request the client sent wrong, which the proxy refuses, is logged
+// as a warning rather than as an error of its own.
 func requireVirtualModel(w http.ResponseWriter, r *http.Request, data map[string]any,
 	profiles map[string]ModelProfile, logger *slog.Logger) (ModelProfile, bool) {
 	ctx := r.Context()
 	modelName, isString := data["model"].(string)
 	if !isString {
-		logger.Error("missing or invalid model in request body")
+		logger.Warn("missing or invalid model in request body")
 		httpError(ctx, w, http.StatusBadRequest, logger)
 		return ModelProfile{}, false
 	}
 	profile, valid := profiles[modelName]
 	if !valid {
-		logger.Error("unsupported model", slog.String("model", modelName))
+		logger.Warn("unsupported model", slog.String("model", modelName))
 		httpError(ctx, w, http.StatusBadRequest, logger)
 		return ModelProfile{}, false
 	}
@@ -50,17 +51,17 @@ func readVirtualModelRequest(w http.ResponseWriter, r *http.Request, profiles ma
 
 // applyEffortOrAnswer validates the chat_template_kwargs member and applies the effort
 // transform applyEffort, answering the client with HTTP 400 and reporting false when either
-// step refuses the request.
+// step refuses the request: a member the client sent wrong, logged as a warning.
 func applyEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[string]any,
 	profile ModelProfile, offWireValue string, logger *slog.Logger,
 	applyEffort func(map[string]any, ModelProfile, string) error) bool {
 	if err := validateChatTemplateKwargs(data); err != nil {
-		logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
+		logger.Warn("invalid chat_template_kwargs", slog.String("error", err.Error()))
 		httpError(r.Context(), w, http.StatusBadRequest, logger)
 		return false
 	}
 	if err := applyEffort(data, profile, offWireValue); err != nil {
-		logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
+		logger.Warn("invalid reasoning effort", slog.String("error", err.Error()))
 		httpError(r.Context(), w, http.StatusBadRequest, logger)
 		return false
 	}

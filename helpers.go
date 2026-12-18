@@ -216,18 +216,20 @@ func parseJSONObject(body []byte) (map[string]any, error) {
 }
 
 // readJSONObject reads the request body within limit bytes and parses it as a JSON object.
-// The second return value is the status code to answer with, 0 on success.
+// The second return value is the status code to answer with, 0 on success. A body the client sent
+// wrong — over the limit, cut short, or not a JSON object — is the client's own failure, and is
+// logged as a warning: the errors the proxy logs as an error are its own.
 func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger, limit int64) (map[string]any, int) {
 	// Full body materialization is required to rewrite JSON fields in-place.
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	requestBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		logger.Error("failed to read body", slog.String("error", err.Error()))
+		logger.Warn("failed to read body", slog.String("error", err.Error()))
 		return nil, readBodyStatusCode(err)
 	}
 	data, err := parseJSONObject(requestBody)
 	if err != nil {
-		logger.Error("failed to parse body as a JSON object", slog.String("error", err.Error()))
+		logger.Warn("failed to parse body as a JSON object", slog.String("error", err.Error()))
 		return nil, http.StatusBadRequest
 	}
 	return data, 0
@@ -301,10 +303,15 @@ func isMessagesForm(data map[string]any) bool {
 }
 
 // relayBody writes a materialised backend response to the client: its status, its headers
-// with hop-by-hop headers removed, and its body bytes.
+// with hop-by-hop headers removed, and its body bytes. A body the proxy rewrote has a length of
+// its own, so the Content-Length the backend declared, when it declared one, is replaced by the
+// length of the bytes written; a backend that declared none gets none, as the response the proxy
+// writes is framed the same way the backend's was.
 func relayBody(w http.ResponseWriter, resp *http.Response, body []byte, logger *slog.Logger) {
 	copyHeaders(w, resp)
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if resp.Header.Get("Content-Length") != "" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(body); err != nil {
 		logger.Error("failed to write response", slog.String("error", err.Error()))
@@ -312,12 +319,36 @@ func relayBody(w http.ResponseWriter, resp *http.Response, body []byte, logger *
 }
 
 // relayStream writes a backend response to the client as it arrives, with its status and
-// its headers with hop-by-hop headers removed.
+// its headers with hop-by-hop headers removed, flushing what it wrote after every read: the
+// response reaches the client as the backend sends it, whatever its Content-Type.
 func relayStream(w http.ResponseWriter, resp *http.Response, logger *slog.Logger) {
 	copyHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		logger.Error("failed to write response", slog.String("error", err.Error()))
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				logger.Error("failed to write response", slog.String("error", err.Error()))
+				return
+			}
+			flushResponse(w)
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				logger.Error("failed to write response", slog.String("error", readErr.Error()))
+			}
+			return
+		}
+	}
+}
+
+// flushResponse sends what was written to w to the client, when w can flush. A response the proxy
+// relays as it arrives is flushed here rather than by the request logger, which only flushes the
+// Content-Types it knows to be streams on its own.
+func flushResponse(w http.ResponseWriter) {
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
 	}
 }
 

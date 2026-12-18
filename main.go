@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hekmon/deepseek-41f-rp/internal/version"
@@ -116,10 +118,10 @@ func main() {
 // runProxy serves the proxy configured by cfg, logging to logs, until ctx is done. The steps of
 // the startup run in order, a failure returning its error before anything tells systemd the proxy
 // is ready: the notifier is taken first, so that nothing started inherits NOTIFY_SOCKET, then the
-// logs open, the HTTP client and the listener are made, and the server serves. restoreSignals,
-// when not nil, is what gives the process its default signal handling back once the graceful
-// shutdown started; see serve.
-func runProxy(ctx context.Context, logs io.Writer, cfg Config, restoreSignals func()) error {
+// logs open, the HTTP client and the listener are made, and the server serves. armSecondSignal,
+// when not nil, is what makes a second signal end the process at once once the graceful shutdown
+// started; see serve and armSecondSignal.
+func runProxy(ctx context.Context, logs io.Writer, cfg Config, armSecondSignal func()) error {
 	// before anything inherits the environment it names the socket in
 	notifier := takeNotifySocket()
 
@@ -142,7 +144,9 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config, restoreSignals fu
 	backendURL, err := url.Parse(cfg.Target)
 	if err != nil {
 		// What the parser could not read it would name, credentials and all: the message stays
-		// about the configuration, not about what it holds.
+		// about the configuration, not about what it holds. The configuration refuses a target
+		// that does not parse before this runs, and a caller that hands runProxy one is refused
+		// here rather than served with no URL to forward to.
 		return errors.New("failed to parse the backend URL")
 	}
 
@@ -177,7 +181,25 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config, restoreSignals fu
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests, statusInterval, restoreSignals)
+	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests, statusInterval, armSecondSignal)
+}
+
+// armSecondSignal makes the next SIGINT or SIGTERM end the process at once, instead of waiting for
+// the drain the first one started. It installs a handler of its own rather than leaving the signals
+// at their default disposition: a process that is the container's PID 1 is not ended by a signal
+// left at its default disposition, which Linux discards, so the handler is what ends it there. The
+// process exits with 128+signal, the status a shell reports of a process the signal ended.
+func armSecondSignal() {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-signals
+		code := 1
+		if number, isNumber := sig.(syscall.Signal); isNumber {
+			code = 128 + int(number)
+		}
+		os.Exit(code)
+	}()
 }
 
 // listenAddress returns the address the proxy listens on: the host and port of the configuration,
@@ -208,12 +230,14 @@ func newServer(handler http.Handler, cfg Config, logger *slog.Logger) *http.Serv
 // status while serving (see runStatus), and stopping before the in-flight requests are drained: the
 // listener is closed at once, and Shutdown gets stopTimeout to let the requests under way end
 // before the remaining connections are cut. interval is how often runStatus renders the status line.
-// restoreSignals, when not nil, is called as the drain starts, before anything is logged about it:
-// the signal that stopped the proxy has done its work, so the handling it needed is given back and a
-// second signal ends the process at once instead of waiting for the drain.
+// The status line stops before systemd is told the proxy is stopping, so nothing is reported as
+// status while the requests in flight drain. armSecondSignal, when not nil, is called as the drain
+// starts, before anything is logged about it: the signal that stopped the proxy has done its work,
+// so the handling it needed is replaced by one that ends the process on a second signal instead of
+// waiting for the drain.
 func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, notifier notifier, server *http.Server,
 	httplogger *httplog.Logger, modifiedRequests *atomic.Int64, interval time.Duration,
-	restoreSignals func()) error {
+	armSecondSignal func()) error {
 	served := make(chan error, 1)
 	go func() {
 		served <- server.Serve(listener)
@@ -223,7 +247,9 @@ func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, noti
 	if err := notifier.notify("READY=1"); err != nil {
 		logger.Warn("failed to tell systemd the proxy is ready", "error", err)
 	}
-	statusCtx, stopStatus := context.WithCancel(ctx)
+	// The status reporter is stopped by the drain, not by ctx: it is the drain that tells systemd
+	// the proxy is stopping, and no status line is rendered once it did.
+	statusCtx, stopStatus := context.WithCancel(context.WithoutCancel(ctx))
 	statusDone := make(chan struct{})
 	go func() {
 		defer close(statusDone)
@@ -246,15 +272,19 @@ func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, noti
 	case <-ctx.Done():
 	}
 	// Whatever stops the proxy (SIGINT or SIGTERM from systemd), systemd shows it stopping while the
-	// requests in flight drain.
+	// requests in flight drain. The status line is no longer reported once it is: the reporter is
+	// stopped and waited for before systemd is told, so a line it was rendering cannot follow the
+	// stopping notification.
+	stopStatus()
+	<-statusDone
 	if err := notifier.notify("STOPPING=1"); err != nil {
 		logger.Warn("failed to tell systemd the proxy is stopping", "error", err)
 	}
-	// The signal the drain was started by has done its work: the process gets its default signal
-	// handling back, so that a second signal ends it at once instead of waiting for the requests in
-	// flight to end.
-	if restoreSignals != nil {
-		restoreSignals()
+	// The signal the drain was started by has done its work: the handling it needed is replaced by
+	// one that ends the process on a second signal, so that signal ends it at once instead of
+	// waiting for the requests in flight to end.
+	if armSecondSignal != nil {
+		armSecondSignal()
 	}
 	logger.Info("shutting down HTTP server...",
 		slog.Duration("grace_period", stopTimeout),

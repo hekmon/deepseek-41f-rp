@@ -93,18 +93,24 @@ func TestConfigLoad(t *testing.T) {
 		args []string
 		want string
 	}
+	// withServedModel is the command line of the cases whose flag is not the served model: the
+	// served model has no default of its own, so it is the one flag the others have to give.
+	withServedModel := []string{"-served-model", servedModel}
 	envDefaults := []struct {
 		name string
 		env  map[string]string
 		read func(Config) string
 		// fromEnv is what the flag reads when it is left out: the variable's value
 		fromEnv string
+		// args is the command line the case is given, before the spelling of the flag it tests
+		args []string
 		// spellings are command lines that give the flag a value of its own, and what the
 		// flag reads with them
 		spellings []flagSpelling
 	}{
 		{
 			name:    "served model",
+			args:    nil,
 			env:     map[string]string{"DEEPSEEK41F_RP_SERVED_MODEL_NAME": "from-env"},
 			read:    func(c Config) string { return c.ServedModelName },
 			fromEnv: "from-env",
@@ -114,6 +120,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "listen",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_LISTEN": "127.0.0.1"},
 			read:    func(c Config) string { return c.Listen },
 			fromEnv: "127.0.0.1",
@@ -124,6 +131,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "port",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
 			read:    func(c Config) string { return strconv.Itoa(c.Port) },
 			fromEnv: "9999",
@@ -134,6 +142,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "target",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_TARGET": "http://from-env.test:8000"},
 			read:    func(c Config) string { return c.Target },
 			fromEnv: "http://from-env.test:8000",
@@ -144,6 +153,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "loglevel",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_LOGLEVEL": "WARN"},
 			read:    func(c Config) string { return c.LogLevel },
 			fromEnv: "WARN",
@@ -154,6 +164,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "virtual model prefix",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": "from-env"},
 			read:    func(c Config) string { return c.VirtualModelPrefix },
 			fromEnv: "from-env",
@@ -164,6 +175,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "enable extended models",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.EnableExtendedModels) },
 			fromEnv: "true",
@@ -173,6 +185,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "enforce sampling params",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.EnforceSamplingParams) },
 			fromEnv: "true",
@@ -182,6 +195,7 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "chat reasoning effort",
+			args:    withServedModel,
 			env:     map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.ChatReasoningEffort) },
 			fromEnv: "true",
@@ -191,14 +205,8 @@ func TestConfigLoad(t *testing.T) {
 		},
 	}
 	for _, tt := range envDefaults {
-		// the served model is the one flag without a default, so it is the only one the
-		// other cases have to give on the command line
-		absent := []string(nil)
-		if tt.name != "served model" {
-			absent = []string{"-served-model", servedModel}
-		}
 		t.Run("the environment supplies the default/"+tt.name, func(t *testing.T) {
-			cfg, err := loadConfig(absent, envLookup(tt.env))
+			cfg, err := loadConfig(tt.args, envLookup(tt.env))
 			if err != nil {
 				t.Fatalf("loadConfig: %v", err)
 			}
@@ -208,7 +216,7 @@ func TestConfigLoad(t *testing.T) {
 		})
 		for _, spelling := range tt.spellings {
 			t.Run("the flag wins over the environment/"+tt.name+"/"+spelling.name, func(t *testing.T) {
-				cfg, err := loadConfig(append(append([]string(nil), absent...), spelling.args...), envLookup(tt.env))
+				cfg, err := loadConfig(append(append([]string(nil), tt.args...), spelling.args...), envLookup(tt.env))
 				if err != nil {
 					t.Fatalf("loadConfig: %v", err)
 				}
@@ -286,22 +294,24 @@ func TestConfigLoad(t *testing.T) {
 
 	// A flag token consumed as another flag's value, or appearing after --, is not a flag the
 	// command line gives: the value it spells is the other flag's, and the flag it names is left
-	// out, to its environment variable or its compiled default.
+	// out, to its environment variable or its compiled default. Each case names the served model
+	// the command line reads, which is the flag token when one was taken as its value.
 	t.Run("arguments that are not a flag", func(t *testing.T) {
 		for _, tt := range []struct {
 			name string
 			args []string
-			want string
+			// wantServedModel is the served model the command line reads.
+			wantServedModel string
 		}{
 			{
-				name: "a flag token consumed as the value of the previous flag",
-				args: []string{"--served-model", "--port"},
-				want: "9000",
+				name:            "a flag token consumed as the value of the previous flag",
+				args:            []string{"--served-model", "--port"},
+				wantServedModel: "--port",
 			},
 			{
-				name: "a flag token after --",
-				args: []string{"--served-model", servedModel, "--", "--port", "9100"},
-				want: "9000",
+				name:            "a flag token after --",
+				args:            []string{"--served-model", servedModel, "--", "--port", "9100"},
+				wantServedModel: servedModel,
 			},
 		} {
 			for _, env := range []struct {
@@ -309,7 +319,7 @@ func TestConfigLoad(t *testing.T) {
 				env  map[string]string
 				want string
 			}{
-				{name: "no environment variable", env: nil, want: tt.want},
+				{name: "no environment variable", env: nil, want: "9000"},
 				{
 					name: "its environment variable",
 					env:  map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
@@ -324,9 +334,8 @@ func TestConfigLoad(t *testing.T) {
 					if got := strconv.Itoa(cfg.Port); got != env.want {
 						t.Errorf("port: want %q, got %q", env.want, got)
 					}
-					if tt.args[1] == "--port" && cfg.ServedModelName != "--port" {
-						t.Errorf("served-model: want %q, the value of the flag it was given to, got %q",
-							"--port", cfg.ServedModelName)
+					if cfg.ServedModelName != tt.wantServedModel {
+						t.Errorf("served-model: want %q, got %q", tt.wantServedModel, cfg.ServedModelName)
 					}
 				})
 			}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -32,10 +31,8 @@ func passthroughHandler(httpCli *http.Client, target *url.URL, logger *slog.Logg
 			return
 		}
 		defer func() { _ = outResp.Body.Close() }()
-		copyHeaders(w, outResp)
-		w.WriteHeader(outResp.StatusCode)
-		if _, err = io.Copy(w, outResp.Body); err != nil {
-			logger.Error("failed to stream back response", slog.String("error", err.Error()))
-		}
+		// The backend's status, its end-to-end headers and its body as they arrive, flushed as
+		// they are read.
+		relayStream(w, outResp, logger)
 	}
 }

@@ -440,6 +440,23 @@ func streamChunk(model, responseModel string) string {
 	}) + "\n\n"
 }
 
+// lineTerminator is one way a backend may end the last data line of a stream: with no terminator
+// at all, or with the line ending its events use.
+type lineTerminator struct {
+	name string
+	raw  string
+}
+
+// lineTerminators returns the endings a backend may leave a trailing data line with, for the line
+// ending its events use: none at all, and that ending once. The terminator the backend sent is the
+// one the proxy keeps, so a rewritten line comes back with it.
+func lineTerminators(name, ending string) []lineTerminator {
+	return []lineTerminator{
+		{name: "no terminator", raw: ""},
+		{name: "one " + name, raw: ending},
+	}
+}
+
 // sseEvents splits a relayed event stream into its events, each without its terminator.
 func sseEvents(body string) []string {
 	if body == "" {

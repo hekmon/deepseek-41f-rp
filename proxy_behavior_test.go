@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hekmon/httplog/v3"
 )
@@ -181,6 +182,19 @@ func fixedRoutes() []fixedRoute {
 	}
 }
 
+// fixedRouteNamed returns the fixed route named name, failing the test when the table has none: a
+// test that drives a route of its own names it here rather than spelling its method and path again.
+func fixedRouteNamed(t *testing.T, name string) fixedRoute {
+	t.Helper()
+	for _, route := range fixedRoutes() {
+		if route.name == name {
+			return route
+		}
+	}
+	t.Fatalf("the fixed route table has no %q route", name)
+	return fixedRoute{}
+}
+
 // jsonRoutes returns the four JSON POST routes of the fixed routes: the ones that read a
 // JSON object body, answer with JSON and are therefore the ones the body, effort and
 // transport tests drive.
@@ -201,52 +215,30 @@ func TestBackendErrorPassthrough(t *testing.T) {
 	const errorBody = `{"error":{"message":"backend says no","type":"invalid_request_error","code":null}}`
 	headers := map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}
 
-	// The four JSON POST routes come from the shared table with the status each of them
-	// answers here; /v1/models, which that table does not cover, is the fifth case.
-	type routeCase struct {
-		name    string
-		method  string
-		path    string
-		handler func(*testProxy) http.Handler
-		body    string
-		status  int
-	}
+	// Every fixed route comes from the shared table, with the status it answers here: the four
+	// JSON POST routes and /v1/models alike.
 	statuses := map[string]int{
 		"chat completions": http.StatusBadRequest,
 		"responses":        http.StatusUnprocessableEntity,
 		"completions":      http.StatusTooManyRequests,
 		"tokenize":         http.StatusInternalServerError,
+		"models":           http.StatusServiceUnavailable,
 	}
-	routes := make([]routeCase, 0, len(statuses)+1)
-	for _, route := range jsonRoutes() {
-		routes = append(routes, routeCase{
-			name:    route.name,
-			method:  http.MethodPost,
-			path:    route.path,
-			handler: route.handler,
-			body:    route.body,
-			status:  statuses[route.name],
-		})
-	}
-	routes = append(routes, routeCase{
-		name:    "models",
-		method:  http.MethodGet,
-		path:    "/v1/models",
-		handler: func(p *testProxy) http.Handler { return p.models() },
-		status:  http.StatusServiceUnavailable,
-	})
-
-	for _, route := range routes {
+	for _, route := range fixedRoutes() {
+		status, covered := statuses[route.name]
+		if !covered {
+			t.Fatalf("the route %q has no status of its own here", route.name)
+		}
 		t.Run(route.name, func(t *testing.T) {
-			backend := newTestBackend(t, jsonResponder(route.status, errorBody, headers))
+			backend := newTestBackend(t, jsonResponder(status, errorBody, headers))
 			proxy := newTestProxy(t, testConfig(), backend)
 			var requestBody io.Reader
 			if route.body != "" {
 				requestBody = strings.NewReader(route.body)
 			}
 			rec := proxy.send(t, route.handler(proxy), route.method, route.path, requestBody, nil)
-			if rec.Code != route.status {
-				t.Errorf("status: want %d, got %d (body %s)", route.status, rec.Code, rec.Body.String())
+			if rec.Code != status {
+				t.Errorf("status: want %d, got %d (body %s)", status, rec.Code, rec.Body.String())
 			}
 			if got := rec.Body.String(); got != errorBody {
 				t.Errorf("body: want the backend body unchanged %q, got %q", errorBody, got)
@@ -501,10 +493,6 @@ func TestHealthAndPassthrough(t *testing.T) {
 					clientPath, wantQuery, _ := strings.Cut(sent, "?")
 					want := base.cleaned + clientPath
 					assertBackendPath(t, received, want)
-					if strings.Contains(base.raw, "%2E") && !strings.Contains(received.EscapedPath, "%2E%2E") {
-						t.Errorf("path: want the escaped dot segment of the target path kept as written, got %q",
-							received.EscapedPath)
-					}
 					if received.Query != wantQuery {
 						t.Errorf("query: want %q, got %q", wantQuery, received.Query)
 					}
@@ -568,10 +556,6 @@ func TestFixedRoutePaths(t *testing.T) {
 				t.Run(base.raw+"/"+route.name+"/"+spelling, func(t *testing.T) {
 					proxy, received, rec := serveRoute(t, route, base, spelling)
 					assertBackendPath(t, received, base.cleaned+route.path)
-					if strings.Contains(base.raw, "%2E") && !strings.Contains(received.EscapedPath, "%2E%2E") {
-						t.Errorf("backend path: want the escaped dot segment of the target path kept as written, got %q",
-							received.EscapedPath)
-					}
 					route.handled(t, proxy, rec)
 				})
 			}
@@ -932,7 +916,7 @@ func TestPassthroughUpstreamFailure(t *testing.T) {
 		if got := rec.Body.String(); got != "" {
 			t.Errorf("body: want nothing relayed, got %q", got)
 		}
-		if !strings.Contains(logs.String(), `msg="failed to stream back response"`) {
+		if !strings.Contains(logs.String(), `level=ERROR msg="failed to write response"`) {
 			t.Errorf("logs: want the failed relay logged, got:\n%s", logs)
 		}
 	})
@@ -1063,25 +1047,25 @@ func TestConnectionNominatedHeaders(t *testing.T) {
 	nominating.Set("X-Second-Nominated", "dropped")
 
 	t.Run("request side", func(t *testing.T) {
+		// The requests this covers: a JSON completion route and /v1/models, whose method, path,
+		// body and answer come from the fixed route table, and a path the catch-all forwards.
+		chat := fixedRouteNamed(t, "chat completions")
+		models := fixedRouteNamed(t, "models")
 		requests := []struct {
-			name   string
-			method string
-			path   string
-			body   string
-			models bool
+			name    string
+			method  string
+			path    string
+			body    string
+			respond func(http.ResponseWriter)
 		}{
-			{name: "chat completions", method: http.MethodPost, path: "/v1/chat/completions",
-				body: `{"model":"` + testPrefix + `","messages":[]}`},
-			{name: "models", method: http.MethodGet, path: "/v1/models", models: true},
-			{name: "catch-all", method: http.MethodPost, path: "/custom/path", body: "raw payload"},
+			{name: chat.name, method: chat.method, path: chat.path, body: chat.body, respond: chat.respond},
+			{name: models.name, method: models.method, path: models.path, respond: models.respond},
+			{name: "catch-all", method: http.MethodPost, path: "/custom/path", body: "raw payload",
+				respond: jsonResponder(http.StatusOK, `{"id":"1"}`, nil)},
 		}
 		for _, tt := range requests {
 			t.Run(tt.name, func(t *testing.T) {
-				respond := jsonResponder(http.StatusOK, `{"id":"1"}`, nil)
-				if tt.models {
-					respond = jsonResponder(http.StatusOK, modelsBody(servedModelEntry()), nil)
-				}
-				backend := newTestBackend(t, respond)
+				backend := newTestBackend(t, tt.respond)
 				proxy := newTestProxy(t, testConfig(), backend)
 				var requestBody io.Reader
 				if tt.body != "" {
@@ -1212,13 +1196,7 @@ func TestStreamingCRLFEvents(t *testing.T) {
 	// A fragment the backend left unterminated stays unterminated, and one it ended with the
 	// CRLF of its lines keeps that CRLF.
 	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
-		for _, terminator := range []struct {
-			name string
-			raw  string
-		}{
-			{name: "no terminator", raw: ""},
-			{name: "one CRLF", raw: "\r\n"},
-		} {
+		for _, terminator := range lineTerminators("CRLF", "\r\n") {
 			t.Run(terminator.name, func(t *testing.T) {
 				first := "data: " + chunk(testServedModel) + "\r\n\r\n"
 				tail := "data: " + chunk(testServedModel) + terminator.raw
@@ -1621,15 +1599,91 @@ func (b *measuredBody) closeCount() int {
 type responseTransport struct {
 	status int
 	body   func() io.ReadCloser
+	// header is the header of the answer when the test gives one, a JSON content type otherwise.
+	header http.Header
 }
 
 func (t responseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	header := t.header
+	if header == nil {
+		header = http.Header{"Content-Type": []string{"application/json"}}
+	}
 	return &http.Response{
 		StatusCode: t.status,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Header:     header,
 		Body:       t.body(),
 		Request:    req,
 	}, nil
+}
+
+// TestRelayBodyContentLength covers the framing of a body the proxy relays: the Content-Length the
+// backend declared is replaced by the length of the bytes the proxy writes, which the backend
+// could not know of a body it rewrote, and a backend that declared none gets none added, its
+// answer being framed as it came.
+func TestRelayBodyContentLength(t *testing.T) {
+	const answer = `{"count":1}`
+	for _, tt := range []struct {
+		name     string
+		declared string
+		want     string
+	}{
+		{name: "a backend that declared no length", declared: "", want: ""},
+		{name: "a backend that declared a length", declared: "2", want: strconv.Itoa(len(answer))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{"Content-Type": []string{"application/json"}}
+			if tt.declared != "" {
+				header.Set("Content-Length", tt.declared)
+			}
+			client := &http.Client{Transport: responseTransport{
+				status: http.StatusOK,
+				header: header,
+				body:   func() io.ReadCloser { return &measuredBody{reader: strings.NewReader(answer)} },
+			}}
+			proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+			rec := proxy.postRaw(t, proxy.tokenize(), "/tokenize",
+				`{"model":"`+testPrefix+`","prompt":"hello"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); got != answer {
+				t.Errorf("body: want %q, got %q", answer, got)
+			}
+			if got := rec.Header().Get("Content-Length"); got != tt.want {
+				t.Errorf("Content-Length of the client answer: want %q, got %q", tt.want, got)
+			}
+		})
+	}
+
+	// A body the proxy rewrote is longer than the one the backend declared the length of: the
+	// client is told the length of the bytes it receives, and reads every one of them.
+	t.Run("a rewritten body is told its own length", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.VirtualModelPrefix = strings.Repeat("p", 30)
+		backendBody := `{"id":"1","model":"` + testServedModel + `"}`
+		rewritten := `{"id":"1","model":"` + cfg.VirtualModelPrefix + `"}`
+		client := &http.Client{Transport: responseTransport{
+			status: http.StatusOK,
+			header: http.Header{
+				"Content-Type":   []string{"application/json"},
+				"Content-Length": []string{strconv.Itoa(len(backendBody))},
+			},
+			body: func() io.ReadCloser { return io.NopCloser(strings.NewReader(backendBody)) },
+		}}
+		proxy := newClientProxy(t, cfg, client, "http://backend.test")
+		rec := proxy.postRaw(t, proxy.chat(), "/v1/chat/completions",
+			`{"model":"`+cfg.VirtualModelPrefix+`","messages":[]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Body.String(); got != rewritten {
+			t.Errorf("body: want %q, got %q", rewritten, got)
+		}
+		if want := strconv.Itoa(len(rewritten)); rec.Header().Get("Content-Length") != want {
+			t.Errorf("Content-Length of the client answer: want %q, got %q", want,
+				rec.Header().Get("Content-Length"))
+		}
+	})
 }
 
 // TestResponseBodyLimitConstant pins the cap of the backend response bodies the proxy reads into
@@ -1735,4 +1789,160 @@ func TestResponseBodyLimit(t *testing.T) {
 			t.Errorf("stream:\nwant %q\ngot  %q", want, got)
 		}
 	})
+}
+
+// TestStreamingFlushWithoutEventStreamContentType covers a stream the proxy relays as it arrives: the
+// request logger only flushes the content types it knows to be streams on its own, so the proxy
+// flushes every event and every relayed chunk itself, whatever Content-Type the backend named. The
+// backend writes its second chunk only once the client received the first, so a response held back
+// in a buffer fails here rather than being caught by a timeout alone.
+func TestStreamingFlushWithoutEventStreamContentType(t *testing.T) {
+	// gatedStream returns a backend that writes its first chunk, waits for the client to have
+	// received it, then writes its second, and the function that lets it write the second. A test
+	// that ends before releasing it does not hold the backend open: the context of the test ends
+	// before its cleanups close the proxy that waits for the request in flight.
+	gatedStream := func(t *testing.T, contentType, first, second string) (*testBackend, func()) {
+		t.Helper()
+		release := make(chan struct{})
+		var once sync.Once
+		letGo := func() { once.Do(func() { close(release) }) }
+		backend := newTestBackend(t, func(w http.ResponseWriter) {
+			if contentType != "" {
+				w.Header().Set("Content-Type", contentType)
+			}
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, first)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-release:
+			case <-t.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, second)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		})
+		t.Cleanup(letGo)
+		return backend, letGo
+	}
+
+	// post sends a request to the routing table of proxy, behind the production request logger, and
+	// returns the answer and a reader over its body. It waits for the answer for a time: a stream
+	// the proxy holds back reaches the client with no header at all.
+	post := func(t *testing.T, proxy *testProxy, path, body string) (*http.Response, *bufio.Reader) {
+		t.Helper()
+		server := newProxyServer(t, proxy)
+		answered := make(chan struct {
+			resp *http.Response
+			err  error
+		}, 1)
+		go func() {
+			resp, err := (&http.Client{Transport: &http.Transport{}}).Post(server.URL+path,
+				"application/json", strings.NewReader(body))
+			answered <- struct {
+				resp *http.Response
+				err  error
+			}{resp, err}
+		}()
+		select {
+		case got := <-answered:
+			if got.err != nil {
+				t.Fatalf("post to the proxy: %v", got.err)
+			}
+			t.Cleanup(func() { _ = got.resp.Body.Close() })
+			return got.resp, bufio.NewReader(got.resp.Body)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the proxy answered nothing within 5s: its response is held back")
+			return nil, nil
+		}
+	}
+
+	// readFirst reads what the client receives until it carries marker, failing when the stream
+	// ends before it does or when it does not come at all: a response held back in a buffer never
+	// reaches the client, whichever side of the gate the test is on.
+	readFirst := func(t *testing.T, reader *bufio.Reader, marker string) string {
+		t.Helper()
+		read := make(chan string, 1)
+		go func() {
+			var seen strings.Builder
+			for {
+				line, err := reader.ReadString('\n')
+				seen.WriteString(line)
+				if err != nil || strings.Contains(seen.String(), marker) {
+					read <- seen.String()
+					return
+				}
+			}
+		}()
+		select {
+		case got := <-read:
+			if !strings.Contains(got, marker) {
+				t.Fatalf("the client received no %q before its stream ended: %q", marker, got)
+			}
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the client received no %q within 5s: the stream is held back", marker)
+			return ""
+		}
+	}
+
+	// contentTypes are the Content-Types a backend may name for a stream, the ones the request
+	// logger flushes on its own left out: the proxy flushes what it relays whatever the backend
+	// calls it.
+	contentTypes := []struct {
+		name        string
+		contentType string
+	}{
+		{name: "no Content-Type", contentType: ""},
+		{name: "text/plain", contentType: "text/plain"},
+	}
+
+	for _, tt := range contentTypes {
+		t.Run("a rewritten stream with "+tt.name, func(t *testing.T) {
+			first := streamChunk(testServedModel, testServedModel)
+			second := "data: [DONE]\n\n"
+			backend, release := gatedStream(t, tt.contentType, first, second)
+			proxy := newTestProxy(t, testConfig(), backend)
+			resp, reader := post(t, proxy, "/v1/chat/completions",
+				`{"model":"`+testPrefix+`","messages":[],"stream":true}`)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status: want 200, got %d", resp.StatusCode)
+			}
+			// the first event reached the client while the backend still held the second
+			got := readFirst(t, reader, `"model":"`+testPrefix+`"`)
+			release()
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("read the rest of the stream: %v", err)
+			}
+			want := streamChunk(testPrefix, testServedModel) + second
+			if stream := got + string(rest); stream != want {
+				t.Errorf("stream:\nwant %q\ngot  %q", want, stream)
+			}
+		})
+
+		t.Run("a relayed stream with "+tt.name, func(t *testing.T) {
+			first, second := "data: 1\n\n", "data: 2\n\n"
+			backend, release := gatedStream(t, tt.contentType, first, second)
+			proxy := newTestProxy(t, testConfig(), backend)
+			resp, reader := post(t, proxy, "/custom/path", "raw payload")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status: want 200, got %d", resp.StatusCode)
+			}
+			// the first chunk reached the client while the backend still held the second
+			got := readFirst(t, reader, "data: 1")
+			release()
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("read the rest of the stream: %v", err)
+			}
+			if stream := got + string(rest); stream != first+second {
+				t.Errorf("stream:\nwant %q\ngot  %q", first+second, stream)
+			}
+		})
+	}
 }

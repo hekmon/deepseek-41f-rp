@@ -5,7 +5,8 @@ on:
     branches: [main, master]
     # A semver version, optionally with a -suffix (v1.2.3-rc.1), the same patterns the release
     # workflow triggers on: a tag such as vtest or v1.2 opens no run here, so it can neither build
-    # nor push an image, nor move :latest onto it.
+    # nor push an image, nor move :latest onto it. A pre-release builds and pushes its own tag only:
+    # :latest follows the stable releases.
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
@@ -62,7 +63,11 @@ jobs:
           docker build -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" .
           docker push "$REGISTRY/$REPOSITORY:$IMAGE_TAG"
 
+      # :latest follows the stable releases only: the tag filter above admits the semver versions,
+      # and the ones without a -suffix are the stable ones, so a pre-release such as v1.2.3-rc.1
+      # publishes its own tag and leaves :latest where it is.
       - name: Also tag with latest
+        if: ${{ !contains(github.ref_name, '-') }}
         env:
           REGISTRY: ghcr.io
           REPOSITORY: ${{ github.repository_owner }}/deepseek-41f-rp

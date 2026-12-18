@@ -1,7 +1,6 @@
 package version
 
 import (
-	"fmt"
 	"runtime"
 	"runtime/debug"
 	"testing"
@@ -52,13 +51,14 @@ func TestVersionFormat(t *testing.T) {
 
 // TestVersion guards the version the proxy reports of the build it was built as: the module version,
 // the Go version and the platform it was built for, or "unknown" with the platform when the build
-// carries no module information.
+// carries no module information. The Go version is the one the build info carries, which is the one
+// String reports.
 func TestVersion(t *testing.T) {
 	var wantString string
 	if info, ok := debug.ReadBuildInfo(); ok {
-		wantString = fmt.Sprintf("%s (%s, %s/%s)", info.Main.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		wantString = Format(info.Main.Version, info.GoVersion, runtime.GOOS, runtime.GOARCH)
 	} else {
-		wantString = fmt.Sprintf("unknown (%s/%s)", runtime.GOOS, runtime.GOARCH)
+		wantString = FormatUnknown(runtime.GOOS, runtime.GOARCH)
 	}
 	if got := String(); got != wantString {
 		t.Errorf("String() = %q, want %q", got, wantString)

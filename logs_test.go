@@ -101,6 +101,17 @@ func TestExitErrorToJournal(t *testing.T) {
 	}
 }
 
+// unsetJournalStream removes JOURNAL_STREAM for the rest of the test, as a process started by hand
+// has it. t.Setenv cannot, so the variable is unset here after the call that records the value to
+// restore when the test ends.
+func unsetJournalStream(t *testing.T) {
+	t.Helper()
+	t.Setenv("JOURNAL_STREAM", "")
+	if err := os.Unsetenv("JOURNAL_STREAM"); err != nil {
+		t.Fatalf("unset JOURNAL_STREAM: %v", err)
+	}
+}
+
 // TestLogsOutsideJournal guards that the journal format is only used for the stream JOURNAL_STREAM
 // names: another output of a service (StandardError=file:...), a command started from a service, or
 // a proxy started by hand gets plain text lines, with their time and level.
@@ -113,8 +124,9 @@ func TestLogsOutsideJournal(t *testing.T) {
 		t.Errorf("expected a text line with its time and level for another stream, got %q", got)
 	}
 	hand, _ := logFile(t)
-	if err := os.Unsetenv("JOURNAL_STREAM"); err != nil {
-		t.Fatal(err)
+	unsetJournalStream(t)
+	if _, set := os.LookupEnv("JOURNAL_STREAM"); set {
+		t.Fatal("expected JOURNAL_STREAM removed from the environment")
 	}
 	slog.New(newLogHandler(hand, slog.LevelInfo)).Warn("warning")
 	if got := readLogs(t, hand); !strings.HasPrefix(got, "time=") || !strings.Contains(got, " level=WARN msg=warning\n") {
@@ -234,7 +246,10 @@ func TestRewrittenRequestBodyLog(t *testing.T) {
 	}
 
 	for _, route := range jsonRoutes() {
-		body := requests[route.name]
+		body, covered := requests[route.name]
+		if !covered {
+			t.Fatalf("the route %q has no request body of its own here", route.name)
+		}
 		drive := func(t *testing.T, level slog.Level, padding string) string {
 			t.Helper()
 			logs := &syncBuffer{}
@@ -430,6 +445,72 @@ func TestHandlerLogEvents(t *testing.T) {
 		hasLine(t, logs, "level=DEBUG",
 			`msg="tokenize request received with a valid virtual model name"`,
 			"virtual_model="+testPrefix, "served_model="+testServedModel)
+	})
+
+	// A request the client sent wrong is refused by the proxy, and its own logs keep the error
+	// level for its own failures: the client's mistake is a warning, which journald colours and
+	// filters apart from the errors of the service.
+	t.Run("a request the client sent wrong is a warning", func(t *testing.T) {
+		for _, tt := range []struct {
+			name     string
+			path     string
+			body     string
+			limit    int64
+			wantCode int
+			wantLog  []string
+		}{
+			{
+				name:     "a body over the limit",
+				path:     "/v1/chat/completions",
+				body:     `{"model":"` + testPrefix + `","messages":[]}`,
+				limit:    8,
+				wantCode: http.StatusRequestEntityTooLarge,
+				wantLog:  []string{"level=WARN", `msg="failed to read body"`},
+			},
+			{
+				name:     "a body that is not a JSON object",
+				path:     "/v1/chat/completions",
+				body:     `{"model":`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="failed to parse body as a JSON object"`},
+			},
+			{
+				name:     "a model the proxy does not serve",
+				path:     "/v1/completions",
+				body:     `{"model":"some-other-model","prompt":"hello"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="unsupported model"`, "model=some-other-model"},
+			},
+			{
+				name:     "a reasoning effort the proxy cannot read",
+				path:     "/v1/chat/completions",
+				body:     `{"model":"` + testPrefix + `","messages":[],"reasoning_effort":"bogus"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="invalid reasoning effort"`},
+			},
+			{
+				name:     "a tokenize model the proxy does not serve",
+				path:     "/tokenize",
+				body:     `{"model":"some-other-model","prompt":"hello"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="tokenize request received with an invalid model name"`},
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+				if tt.limit > 0 {
+					proxy.limits.request = tt.limit
+				}
+				rec := proxy.postRaw(t, proxy.mux(), tt.path, tt.body)
+				if rec.Code != tt.wantCode {
+					t.Fatalf("status: want %d, got %d (body %s)", tt.wantCode, rec.Code, rec.Body.String())
+				}
+				hasLine(t, logs, tt.wantLog...)
+				if strings.Contains(logs.String(), "level=ERROR") {
+					t.Errorf("logs: want no error level for a request the client sent wrong, got:\n%s", logs)
+				}
+			})
+		}
 	})
 
 	t.Run("a streaming event rewrite", func(t *testing.T) {

@@ -373,9 +373,14 @@ func command(logs io.Writer, getenv func(string) (string, bool)) *cli.Command {
 			}
 			ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			// stop is also handed to the proxy: calling it gives the process its default signal
-			// handling back, which a second signal needs to end the drain started by the first.
-			return runProxy(ctx, logs, cfg, stop)
+			// The proxy is handed what ends it on a second signal: the handler of its own is
+			// installed first, so that the signals are never left at their default disposition,
+			// which a second signal needs to be delivered to the handler rather than to a PID 1
+			// the kernel drops it for.
+			return runProxy(ctx, logs, cfg, func() {
+				armSecondSignal()
+				stop()
+			})
 		},
 	}
 }

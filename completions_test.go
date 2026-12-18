@@ -657,13 +657,7 @@ func TestStreamingChatRewrite(t *testing.T) {
 	// fragment of a stream that the backend left unterminated stays unterminated, and no
 	// line feed is added or dropped.
 	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
-		for _, terminator := range []struct {
-			name string
-			raw  string
-		}{
-			{name: "no terminator", raw: ""},
-			{name: "one line feed", raw: "\n"},
-		} {
+		for _, terminator := range lineTerminators("line feed", "\n") {
 			t.Run(terminator.name, func(t *testing.T) {
 				first := "data: " + marshalJSONNoTest(map[string]any{"model": testServedModel, "id": "chunk-1"}) + "\n\n"
 				tail := "data: " + marshalJSONNoTest(map[string]any{"model": testServedModel, "id": "chunk-2"}) + terminator.raw
@@ -782,13 +776,7 @@ func TestLegacyCompletions(t *testing.T) {
 	// fragment of a stream that the backend left unterminated stays unterminated, and no
 	// line feed is added or dropped.
 	t.Run("a trailing data line keeps the terminator the backend sent", func(t *testing.T) {
-		for _, terminator := range []struct {
-			name string
-			raw  string
-		}{
-			{name: "no terminator", raw: ""},
-			{name: "one line feed", raw: "\n"},
-		} {
+		for _, terminator := range lineTerminators("line feed", "\n") {
 			t.Run(terminator.name, func(t *testing.T) {
 				first := "data: " + marshalJSONNoTest(map[string]any{
 					"id": "cmpl-1", "model": testServedModel, "text": "once",

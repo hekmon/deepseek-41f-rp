@@ -32,7 +32,7 @@ func tokenizeHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles
 		if rawModel, present := data["model"]; present {
 			var isString bool
 			if modelName, isString = rawModel.(string); !isString {
-				logger.Error("tokenize request received with a non-string model name")
+				logger.Warn("tokenize request received with a non-string model name")
 				httpError(ctx, w, http.StatusBadRequest, logger)
 				return
 			}
@@ -46,7 +46,7 @@ func tokenizeHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles
 		} else {
 			profile, valid := profiles[modelName]
 			if !valid {
-				logger.Error("tokenize request received with an invalid model name",
+				logger.Warn("tokenize request received with an invalid model name",
 					slog.String("requested_model", modelName),
 					slog.String("served_model", cfg.ServedModelName),
 				)

@@ -176,13 +176,6 @@ func TestCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("a duplicated flag refuses the configuration", func(t *testing.T) {
-		_, err := loadConfig([]string{"--served-model", "one", "--served-model", "two"}, noEnv)
-		if err == nil || !strings.Contains(err.Error(), "can't duplicate this flag") {
-			t.Errorf("want the repeated flag refused, got %v", err)
-		}
-	})
-
 	// Every flag of the command line is given once: a second spelling of any of them is
 	// refused rather than the last value silently winning.
 	t.Run("every flag given twice is refused", func(t *testing.T) {

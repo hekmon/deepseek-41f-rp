@@ -8,10 +8,9 @@ import (
 )
 
 // streamResponse relays a streaming backend response event by event, passing every event
-// through rewrite. An event ends at its blank line, of LF or of CRLF. Note: no explicit
-// Flush() call is needed here — the httplog middleware wraps the ResponseWriter and
-// auto-flushes on every Write() when Content-Type is a streamable type (e.g.
-// text/event-stream).
+// through rewrite. An event ends at its blank line, of LF or of CRLF. Every event is flushed as
+// it is written: the request logger only flushes the content types it knows to be streams on its
+// own, and the proxy relays the events of a backend that names another type, or none.
 func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite func([]byte) []byte) error {
 	buf := make([]byte, 0, 4096)
 	temp := make([]byte, 4096)
@@ -43,6 +42,7 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 			if _, werr := w.Write(rewrite(event)); werr != nil {
 				return werr
 			}
+			flushResponse(w)
 		}
 
 		// Compact buffer to release consumed prefix memory
@@ -56,6 +56,7 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 				if _, werr := w.Write(rewrite(buf)); werr != nil {
 					return werr
 				}
+				flushResponse(w)
 			}
 			return nil
 		}
