@@ -35,6 +35,24 @@ func helpFlagLine(t *testing.T, help, name string) string {
 	return ""
 }
 
+// flagDefault is one flag of the generated help and the default its line must end with.
+type flagDefault struct {
+	flag        string
+	defaultText string
+}
+
+// assertHelpDefaults fails unless the help line of every flag ends with the default text it is given:
+// the help of a flag carries its default at the end of its line, after the usage it serves.
+func assertHelpDefaults(t *testing.T, help string, wants []flagDefault) {
+	t.Helper()
+	for _, want := range wants {
+		line := helpFlagLine(t, help, want.flag)
+		if !strings.HasSuffix(line, want.defaultText) {
+			t.Errorf("--%s: want the line to end with %q, got %q", want.flag, want.defaultText, line)
+		}
+	}
+}
+
 // TestCommand guards the command line of the proxy: --help and --version are answered without
 // running the proxy nor loading a configuration, the help shows the values the environment
 // variables give the flags, the flags keep working under both spellings, and a flag given twice
@@ -108,7 +126,7 @@ func TestCommand(t *testing.T) {
 		for _, arg := range []string{"--help", "-h"} {
 			t.Run(arg, func(t *testing.T) {
 				help := helpOf(t, arg, env)
-				for _, want := range []struct{ flag, defaultText string }{
+				assertHelpDefaults(t, help, []flagDefault{
 					{"listen", "(default: 127.0.0.1)"},
 					{"port", "(default: 9101)"},
 					{"loglevel", `(default: "")`},
@@ -116,11 +134,7 @@ func TestCommand(t *testing.T) {
 					// the variables that do not exist leave the compiled defaults
 					{"target", `(default: "http://127.0.0.1:8000")`},
 					{"virtual-model-prefix", `(default: "deepseek41f")`},
-				} {
-					if line := helpFlagLine(t, help, want.flag); !strings.Contains(line, want.defaultText) {
-						t.Errorf("--%s: want %q in the help line, got %q", want.flag, want.defaultText, line)
-					}
-				}
+				})
 				// --served-model has no compiled default, and neither boolean flag without a
 				// variable shows one either
 				for _, flag := range []string{"served-model", "enforce-sampling-params", "chat-reasoning-effort"} {
@@ -142,15 +156,11 @@ func TestCommand(t *testing.T) {
 			"DEEPSEEK41F_RP_SERVED_MODEL_NAME":       "deepseek-ai/DeepSeek-V4.1-Flash",
 		})
 		help := helpOf(t, "--help", env)
-		for _, want := range []struct{ flag, defaultText string }{
+		assertHelpDefaults(t, help, []flagDefault{
 			{"port", "(default: http)"},
 			{"enforce-sampling-params", "(default: maybe)"},
 			{"served-model", "(default: deepseek-ai/DeepSeek-V4.1-Flash)"},
-		} {
-			if line := helpFlagLine(t, help, want.flag); !strings.Contains(line, want.defaultText) {
-				t.Errorf("--%s: want %q in the help line, got %q", want.flag, want.defaultText, line)
-			}
-		}
+		})
 	})
 
 	t.Run("a flag given twice is refused", func(t *testing.T) {

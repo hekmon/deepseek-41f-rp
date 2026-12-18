@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,12 +15,12 @@ import (
 // fields and reasoning mirror — so its count matches the chat prompt. Every other shape
 // only receives the served model name.
 func tokenizeHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	logger *slog.Logger, modifiedRequests *atomic.Int64, bodyLimit int64) http.HandlerFunc {
+	logger *slog.Logger, modifiedRequests *atomic.Int64, limits bodyLimits) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, statusCode := readJSONObject(w, r, logger, bodyLimit)
+		data, statusCode := readJSONObject(w, r, logger, limits.request)
 		if statusCode != 0 {
 			httpError(ctx, w, statusCode, logger)
 			return
@@ -75,19 +74,15 @@ func tokenizeHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles
 		}
 		logRewrittenRequestBody(ctx, logger, requestBody)
 		modifiedRequests.Add(1)
-		// A tokenize answer is read in one piece and carries no stream of events, so the
-		// client's Accept-Encoding is forwarded as it came.
-		outResp := sendUpstream(w, r, httpCli, target, requestBody, false, logger)
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
 		if outResp == nil {
 			return
 		}
 		defer func() { _ = outResp.Body.Close() }()
 		// The backend response is relayed with its status and its body bytes, headers
 		// included but hop-by-hop headers removed.
-		responseBody, err := io.ReadAll(outResp.Body)
-		if err != nil {
-			logger.Error("failed to read response body", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusInternalServerError, logger)
+		responseBody, ok := readRelayedBody(ctx, w, outResp.Body, limits.response, logger)
+		if !ok {
 			return
 		}
 		relayBody(w, outResp, responseBody, logger)

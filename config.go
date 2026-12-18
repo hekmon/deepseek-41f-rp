@@ -46,7 +46,15 @@ func (c Config) Validate() error {
 	}
 	target, err := url.Parse(c.Target)
 	if err != nil {
-		return fmt.Errorf("target is not a URL: %w", err)
+		// The parser names the target it could not read in its error, credentials and all: what
+		// the proxy reports stays about the configuration, never about what it holds.
+		return errors.New("target is not a URL")
+	}
+	if target.User != nil {
+		// The proxy never sent the credentials of the target anywhere, and a target carrying them
+		// is a mistake it says out loud rather than drops silently: neither the name nor the
+		// password is repeated back.
+		return errors.New("target must not carry credentials (a username or a password)")
 	}
 	if target.Scheme != "http" && target.Scheme != "https" {
 		return errors.New("target must be an http or https URL")
@@ -365,7 +373,9 @@ func command(logs io.Writer, getenv func(string) (string, bool)) *cli.Command {
 			}
 			ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
-			return runProxy(ctx, logs, cfg)
+			// stop is also handed to the proxy: calling it gives the process its default signal
+			// handling back, which a second signal needs to end the drain started by the first.
+			return runProxy(ctx, logs, cfg, stop)
 		},
 	}
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"net/http"
 	"reflect"
 	"strings"
@@ -825,13 +824,14 @@ func TestFixModelNameInResponse(t *testing.T) {
 		input        string
 		virtualModel string
 		wantSame     bool
-		wantContains string
+		// want is the model member the rewritten body must carry, parsed back out of it.
+		wantModel string
 	}{
 		{
 			name:         "replaces model name",
 			input:        `{"model":"DeepSeek/DeepSeek-V4.1-Flash","choices":[]}`,
 			virtualModel: "deepseek41f-thinking-low",
-			wantContains: `"model":"deepseek41f-thinking-low"`,
+			wantModel:    "deepseek41f-thinking-low",
 		},
 		{
 			name:         "no model field",
@@ -856,8 +856,12 @@ func TestFixModelNameInResponse(t *testing.T) {
 				}
 				return
 			}
-			if !bytes.Contains(got, []byte(tt.wantContains)) {
-				t.Errorf("expected output to contain %q, got %s", tt.wantContains, string(got))
+			body := decodeObject(t, string(got))
+			if model := body["model"]; model != tt.wantModel {
+				t.Errorf("model: want %q, got %v in %s", tt.wantModel, model, string(got))
+			}
+			if len(body) != 2 {
+				t.Errorf("body: want only the model and choices members, got %s", string(got))
 			}
 		})
 	}
@@ -871,13 +875,16 @@ func TestFixModelNameInSSE(t *testing.T) {
 		event        string
 		virtualModel string
 		wantSame     bool
-		wantContains string
+		// wantLine is the line of the event the rewrite keeps, when the whole event is not compared.
+		wantLine string
+		// wantModel is the model member the data line's payload must carry once rewritten.
+		wantModel string
 	}{
 		{
 			name:         "replaces model in data line",
 			event:        "data: {\"model\":\"backend-model\",\"choices\":[]}\n\n",
 			virtualModel: "deepseek41f-thinking-low",
-			wantContains: `"model":"deepseek41f-thinking-low"`,
+			wantModel:    "deepseek41f-thinking-low",
 		},
 		{
 			name:         "ignores DONE",
@@ -895,7 +902,8 @@ func TestFixModelNameInSSE(t *testing.T) {
 			name:         "preserves non-data lines",
 			event:        "id: 123\ndata: {\"model\":\"backend\"}\n\n",
 			virtualModel: "deepseek41f-virt",
-			wantContains: "id: 123",
+			wantLine:     "id: 123",
+			wantModel:    "deepseek41f-virt",
 		},
 		{
 			name:         "invalid json in data line",
@@ -914,8 +922,31 @@ func TestFixModelNameInSSE(t *testing.T) {
 				}
 				return
 			}
-			if !bytes.Contains(got, []byte(tt.wantContains)) {
-				t.Errorf("expected output to contain %q, got %q", tt.wantContains, string(got))
+			// The rewritten event is an event of one data line carrying the virtual model, and the
+			// other lines of the event it was given, its terminator included.
+			events := sseEvents(string(got))
+			if len(events) != 1 {
+				t.Fatalf("event: want one event, got %q", string(got))
+			}
+			lines := strings.Split(events[0], "\n")
+			var payload string
+			for _, line := range lines {
+				if tt.wantLine != "" && line == tt.wantLine {
+					tt.wantLine = ""
+				}
+				if after, isData := strings.CutPrefix(line, "data: "); isData {
+					payload = after
+				}
+			}
+			if tt.wantLine != "" {
+				t.Errorf("event: want the line %q kept, got %q", tt.wantLine, string(got))
+			}
+			if payload == "" {
+				t.Fatalf("event: want a data line, got %q", string(got))
+			}
+			rewritten := decodeObject(t, payload)
+			if model := rewritten["model"]; model != tt.wantModel {
+				t.Errorf("model: want %q, got %v in %q", tt.wantModel, model, string(got))
 			}
 		})
 	}

@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"io"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -17,7 +17,7 @@ import (
 // forwarded as it came and the backend's answer is relayed as it came, with no entry to
 // adapt.
 func modelsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	virtualModels []string, logger *slog.Logger) http.HandlerFunc {
+	virtualModels []string, limits bodyLimits, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logger := logger.With(httplog.GetReqIDSLogAttr(ctx))
@@ -33,6 +33,7 @@ func modelsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles m
 		req.URL.RawPath = ""
 		rewriteRequestURL(req, target)
 		stripHopByHopHeaders(req)
+		requestIdentityEncoding(req)
 		req.RequestURI = "" // Clear RequestURI for client request
 
 		// Send request to backend. Every upstream failure on this endpoint is answered with
@@ -57,11 +58,18 @@ func modelsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles m
 		}
 
 		// Read backend response
-		// Full body materialization is required to rewrite JSON fields in-place.
-		body, err := io.ReadAll(resp.Body)
+		// Full body materialization is required to rewrite JSON fields in-place, within the cap
+		// of the response bodies the proxy reads into memory.
+		body, err := readBackendBody(resp.Body, limits.response)
 		if err != nil {
-			logger.Error("failed to read models response", slog.Any("error", err))
-			// The same flat 502 as above: the backend's list could not be read.
+			if errors.Is(err, errResponseBodyTooLarge) {
+				logger.Error("backend models response is over the size limit",
+					slog.Int64("limit", limits.response))
+			} else {
+				logger.Error("failed to read models response", slog.Any("error", err))
+			}
+			// The same flat 502 as above: the backend's list could not be read, or is too large
+			// for the proxy to read at all.
 			httpError(ctx, w, http.StatusBadGateway, logger)
 			return
 		}

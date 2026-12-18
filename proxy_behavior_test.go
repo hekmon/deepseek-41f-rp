@@ -1,7 +1,7 @@
 package main
 
 import (
-	"compress/gzip"
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -634,7 +635,7 @@ func TestRequestBodyLimit(t *testing.T) {
 	for _, route := range jsonRoutes() {
 		t.Run(route.name, func(t *testing.T) {
 			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
-			proxy.bodyLimit = limit
+			proxy.limits.request = limit
 			rec := proxy.send(t, route.handler(proxy), http.MethodPost, route.path, oversizedReader(limit), nil)
 			if rec.Code != http.StatusRequestEntityTooLarge {
 				t.Errorf("status: want 413, got %d (body %s)", rec.Code, rec.Body.String())
@@ -644,30 +645,58 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 
 	// Only the four JSON routes read the body: /v1/models and the catch-all forward one over
-	// the limit of the proxy, whole, whatever its size.
-	t.Run("models", func(t *testing.T) {
-		backend := newDiscardBackend(t)
-		proxy := newTestProxy(t, testConfig(), backend)
-		rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", oversizedReader(maxRequestBodySize), nil)
-		if rec.Code != http.StatusOK {
-			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
-		}
-		if got := backend.last(t).BodyLength; int64(got) != maxRequestBodySize+1 {
-			t.Errorf("backend received %d body bytes, want %d", got, maxRequestBodySize+1)
-		}
-	})
+	// the limit of the proxy, whole, whatever its size. The transport they are sent through counts
+	// the bytes it is handed, so that the test moves no 100 MiB over a loopback socket.
+	for _, tt := range []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "models", method: http.MethodGet, path: "/v1/models"},
+		{name: "catch-all", method: http.MethodPost, path: "/upload"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := &countingTransport{}
+			proxy := newClientProxy(t, testConfig(), &http.Client{Transport: transport}, "http://backend.test")
+			rec := proxy.send(t, proxy.mux(), tt.method, tt.path, oversizedReader(maxRequestBodySize), nil)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			if got := transport.counted(); got != maxRequestBodySize+1 {
+				t.Errorf("the backend would receive %d body bytes, want %d", got, maxRequestBodySize+1)
+			}
+		})
+	}
+}
 
-	t.Run("catch-all", func(t *testing.T) {
-		backend := newDiscardBackend(t)
-		proxy := newTestProxy(t, testConfig(), backend)
-		rec := proxy.send(t, proxy.mux(), http.MethodPost, "/upload", oversizedReader(maxRequestBodySize), nil)
-		if rec.Code != http.StatusOK {
-			t.Errorf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
-		}
-		if got := backend.last(t).BodyLength; int64(got) != maxRequestBodySize+1 {
-			t.Errorf("backend received %d body bytes, want %d", got, maxRequestBodySize+1)
-		}
-	})
+// countingTransport answers every request without a backend, counting the bytes of the request
+// body the proxy hands it.
+type countingTransport struct {
+	mu         sync.Mutex
+	bodyLength int64
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	length, err := io.Copy(io.Discard, req.Body)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.bodyLength += length
+	t.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"object":"list"}`)),
+		Request:    req,
+	}, nil
+}
+
+// counted returns the number of body bytes the proxy handed the transport.
+func (t *countingTransport) counted() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bodyLength
 }
 
 // refusedTarget returns a URL on which no server listens, so any connection attempt is
@@ -751,25 +780,15 @@ func TestBackendTransportFailure(t *testing.T) {
 // response status has been sent: the client keeps the 2xx it was given and the events
 // relayed up to the failure, with no second status and no error body added.
 func TestStreamingBodyReadFailure(t *testing.T) {
-	// One chunk carries both the members the three routes rewrite: the top-level model of a
-	// chat or completions chunk and the response model of a responses event. Each route
-	// rewrites its own member only.
-	chunk := func(model, responseModel string) string {
-		return "data: " + marshalJSONNoTest(map[string]any{
-			"id":       "chunk-1",
-			"model":    model,
-			"response": map[string]any{"id": "resp-1", "model": responseModel},
-		}) + "\n\n"
-	}
-	backendChunk := chunk(testServedModel, testServedModel)
+	backendChunk := streamChunk(testServedModel, testServedModel)
 
 	for _, route := range jsonRoutes() {
 		if route.name == "tokenize" {
 			continue // /tokenize reads its response in one piece, it does not stream
 		}
-		relayedChunk := chunk(testPrefix, testServedModel)
+		relayedChunk := streamChunk(testPrefix, testServedModel)
 		if route.name == "responses" {
-			relayedChunk = chunk(testServedModel, testPrefix)
+			relayedChunk = streamChunk(testServedModel, testPrefix)
 		}
 		t.Run(route.name, func(t *testing.T) {
 			client := &http.Client{Transport: midStreamErrorTransport{chunk: backendChunk}}
@@ -913,7 +932,7 @@ func TestPassthroughUpstreamFailure(t *testing.T) {
 		if got := rec.Body.String(); got != "" {
 			t.Errorf("body: want nothing relayed, got %q", got)
 		}
-		if !strings.Contains(logs.String(), "failed to stream back response") {
+		if !strings.Contains(logs.String(), `msg="failed to stream back response"`) {
 			t.Errorf("logs: want the failed relay logged, got:\n%s", logs)
 		}
 	})
@@ -965,10 +984,15 @@ func TestRequestIDFromHTTPLogger(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
 	}
-	const wantID = "(request id #2)"
-	if got := rec.Body.String(); !strings.Contains(got, wantID) {
-		t.Errorf("error body: want the ID the request logger assigned %q, got %q", wantID, got)
+	wantMessage := "Bad Request - check deepseek-41f-rp logs for more details (request id #2)"
+	errorObject, isObject := decodeObject(t, rec.Body.String())["error"].(map[string]any)
+	if !isObject {
+		t.Fatalf("error: want an object, got %s", rec.Body.String())
 	}
+	if got := errorObject["message"]; got != wantMessage {
+		t.Errorf("error.message: want the ID the request logger assigned, %q, got %v", wantMessage, got)
+	}
+	assertNumber(t, "error.code", errorObject["code"], http.StatusBadRequest)
 }
 
 // TestErrorBodyShape covers the JSON error the proxy answers a refused request with: an
@@ -1215,123 +1239,500 @@ func TestStreamingCRLFEvents(t *testing.T) {
 	})
 }
 
-// recordingBackend is a backend that records the Accept-Encoding of every request it receives,
-// and answers a gzip-compressed event stream to a client that asked for gzip and plain JSON
-// otherwise.
-type recordingBackend struct {
-	mu       sync.Mutex
-	accepted []string
-	stream   string
-}
-
-func (b *recordingBackend) lastAcceptEncoding() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.accepted) == 0 {
-		return ""
-	}
-	return b.accepted[len(b.accepted)-1]
-}
-
-// TestStreamingAcceptEncoding covers the compression of a streaming completion: the client's
-// Accept-Encoding header is dropped from the outbound request, so the transport itself
-// negotiates gzip and hands the proxy the decompressed events it rewrites. A non-streaming
-// completion, /tokenize, /v1/models and the catch-all forward the client's header unchanged.
-func TestStreamingAcceptEncoding(t *testing.T) {
+// TestOutboundAcceptEncodingIdentity covers the encoding the proxy asks the backend for: every
+// request it makes to the backend — the four fixed POST routes, the two methods of /v1/models and
+// the catch-all passthrough — carries Accept-Encoding: identity, replacing the gzip the client
+// sent. The proxy compresses nothing itself, so a client asking for gzip receives the identity
+// answer the backend gave, whole.
+func TestOutboundAcceptEncodingIdentity(t *testing.T) {
+	// The answer the backend gives when asked for identity, and the answer the client receives:
+	// a completion route rewrites the model member it names.
+	backendCompletion := `{"id":"1","model":"` + testServedModel + `"}`
+	clientCompletion := `{"id":"1","model":"` + testPrefix + `"}`
 	// One chunk carrying the members the three completion routes rewrite.
-	chunk := func(model, responseModel string) string {
-		return "data: " + marshalJSONNoTest(map[string]any{
-			"id":       "chunk-1",
-			"model":    model,
-			"response": map[string]any{"id": "resp-1", "model": responseModel},
-		}) + "\n\n"
-	}
-	stream := chunk(testServedModel, testServedModel)
-	backend := &recordingBackend{stream: stream}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backend.mu.Lock()
-		backend.accepted = append(backend.accepted, r.Header.Get("Accept-Encoding"))
-		backend.mu.Unlock()
-		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Content-Encoding", "gzip")
-			w.WriteHeader(http.StatusOK)
-			compressed := gzip.NewWriter(w)
-			_, _ = compressed.Write([]byte(stream))
-			_ = compressed.Close()
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"1"}`)
-	}))
-	t.Cleanup(server.Close)
+	streamed := streamChunk(testServedModel, testServedModel)
+	relayedStream := streamChunk(testPrefix, testServedModel)
 
-	// send runs one request carrying the client's own Accept-Encoding through the routing
-	// table, and returns the answer and the header the backend received.
-	send := func(t *testing.T, method, path, body string) (*httptest.ResponseRecorder, string) {
-		t.Helper()
-		proxy := newClientProxy(t, testConfig(), server.Client(), server.URL)
-		var requestBody io.Reader
-		if body != "" {
-			requestBody = strings.NewReader(body)
-		}
-		rec := proxy.send(t, proxy.mux(), method, path, requestBody,
-			http.Header{"Accept-Encoding": []string{"br"}})
-		return rec, backend.lastAcceptEncoding()
-	}
-
-	t.Run("a streaming completion is decompressed by the transport", func(t *testing.T) {
-		for _, route := range jsonRoutes() {
-			if route.name == "tokenize" {
-				continue // a tokenize answer is read in one piece, it does not stream
+	// exact checks that the client received the body want.
+	exact := func(want string) func(*testing.T, *httptest.ResponseRecorder) {
+		return func(t *testing.T, rec *httptest.ResponseRecorder) {
+			t.Helper()
+			if got := rec.Body.String(); got != want {
+				t.Errorf("body: want %q, got %q", want, got)
 			}
-			t.Run(route.name, func(t *testing.T) {
-				request := strings.Replace(route.body, `"model":"`+testPrefix+`"`,
-					`"model":"`+testPrefix+`","stream":true`, 1)
-				rec, acceptEncoding := send(t, route.method, route.path, request)
-				if acceptEncoding != "gzip" {
-					t.Errorf("Accept-Encoding of the outbound request: want the gzip the transport negotiated, got %q",
-						acceptEncoding)
-				}
-				if rec.Code != http.StatusOK {
-					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
-				}
-				relayed := chunk(testPrefix, testServedModel)
-				if route.name == "responses" {
-					relayed = chunk(testServedModel, testPrefix)
-				}
-				if got := rec.Body.String(); got != relayed {
-					t.Errorf("stream:\nwant %q\ngot  %q", relayed, got)
-				}
-			})
 		}
-	})
+	}
 
-	// Every other request forwards the client's Accept-Encoding, as it forwards every other
-	// end-to-end header.
-	for _, tt := range []struct {
-		name   string
-		method string
-		path   string
-		body   string
+	// Every route family the proxy forwards, with the request the client sends, the identity
+	// answer the backend gives, and the check of the answer the client must receive.
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		respond func(http.ResponseWriter)
+		check   func(*testing.T, *httptest.ResponseRecorder)
 	}{
-		{name: "a non-streaming chat completion", method: http.MethodPost, path: "/v1/chat/completions",
-			body: `{"model":"` + testPrefix + `","messages":[]}`},
-		{name: "a non-streaming responses request", method: http.MethodPost, path: "/v1/responses",
-			body: `{"model":"` + testPrefix + `","input":"hello"}`},
-		{name: "a non-streaming completion", method: http.MethodPost, path: "/v1/completions",
-			body: `{"model":"` + testPrefix + `","prompt":"hello","stream":false}`},
-		{name: "tokenize", method: http.MethodPost, path: "/tokenize",
-			body: `{"model":"` + testPrefix + `","prompt":"hello","stream":true}`},
-		{name: "models", method: http.MethodGet, path: "/v1/models"},
-		{name: "catch-all", method: http.MethodPost, path: "/custom/path", body: "raw payload"},
-	} {
+		{
+			name:    "chat completions",
+			method:  http.MethodPost,
+			path:    "/v1/chat/completions",
+			body:    `{"model":"` + testPrefix + `","messages":[]}`,
+			respond: jsonResponder(http.StatusOK, backendCompletion, nil),
+			check:   exact(clientCompletion),
+		},
+		{
+			name:    "responses",
+			method:  http.MethodPost,
+			path:    "/v1/responses",
+			body:    `{"model":"` + testPrefix + `","input":"hello"}`,
+			respond: jsonResponder(http.StatusOK, backendCompletion, nil),
+			check:   exact(clientCompletion),
+		},
+		{
+			name:    "completions",
+			method:  http.MethodPost,
+			path:    "/v1/completions",
+			body:    `{"model":"` + testPrefix + `","prompt":"hello"}`,
+			respond: jsonResponder(http.StatusOK, backendCompletion, nil),
+			check:   exact(clientCompletion),
+		},
+		{
+			name:    "a streaming chat completion",
+			method:  http.MethodPost,
+			path:    "/v1/chat/completions",
+			body:    `{"model":"` + testPrefix + `","messages":[],"stream":true}`,
+			respond: sseResponder(streamed),
+			check:   exact(relayedStream),
+		},
+		{
+			name:    "tokenize",
+			method:  http.MethodPost,
+			path:    "/tokenize",
+			body:    `{"model":"` + testPrefix + `","prompt":"hello"}`,
+			respond: jsonResponder(http.StatusOK, `{"count":1}`, nil),
+			check:   exact(`{"count":1}`),
+		},
+		{
+			name:    "GET /v1/models",
+			method:  http.MethodGet,
+			path:    "/v1/models",
+			respond: jsonResponder(http.StatusOK, modelsBody(servedModelEntry()), nil),
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				if _, present := modelsByID(t, rec.Body.String())[testPrefix]; !present {
+					t.Errorf("data: want the virtual model %q, got %s", testPrefix, rec.Body.String())
+				}
+			},
+		},
+		{
+			name:    "HEAD /v1/models",
+			method:  http.MethodHead,
+			path:    "/v1/models",
+			respond: jsonResponder(http.StatusOK, modelsBody(servedModelEntry()), nil),
+			check:   exact(""),
+		},
+		{
+			name:    "catch-all passthrough",
+			method:  http.MethodPost,
+			path:    "/custom/path",
+			body:    "raw payload",
+			respond: jsonResponder(http.StatusOK, backendCompletion, nil),
+			check:   exact(backendCompletion),
+		},
+	}
+
+	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			_, acceptEncoding := send(t, tt.method, tt.path, tt.body)
-			if acceptEncoding != "br" {
-				t.Errorf("Accept-Encoding of the outbound request: want the client's %q, got %q", "br", acceptEncoding)
+			// The backend records the Accept-Encoding of the request it receives, and answers it
+			// uncompressed.
+			var mu sync.Mutex
+			var accepted []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				accepted = append(accepted, r.Header.Get("Accept-Encoding"))
+				mu.Unlock()
+				tt.respond(w)
+			}))
+			t.Cleanup(server.Close)
+
+			proxy := newClientProxy(t, testConfig(), server.Client(), server.URL)
+			var requestBody io.Reader
+			if tt.body != "" {
+				requestBody = strings.NewReader(tt.body)
+			}
+			rec := proxy.send(t, proxy.mux(), tt.method, tt.path, requestBody,
+				http.Header{"Accept-Encoding": []string{"gzip"}})
+			mu.Lock()
+			got, count := accepted, len(accepted)
+			mu.Unlock()
+			if count != 1 {
+				t.Fatalf("the backend received %d request(s), want 1", count)
+			}
+			if got[0] != "identity" {
+				t.Errorf("Accept-Encoding of the backend request: want identity, got %q", got[0])
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			// The proxy compresses nothing: what the client receives is the identity answer, with
+			// no encoding of its own.
+			if got := rec.Header().Get("Content-Encoding"); got != "" {
+				t.Errorf("Content-Encoding of the client answer: want none, got %q", got)
+			}
+			tt.check(t, rec)
+		})
+	}
+
+	// The health check answers on its own: no request, and so no header, reaches the backend.
+	t.Run("/health asks the backend nothing", func(t *testing.T) {
+		backend := newTestBackend(t, jsonResponder(http.StatusOK, `{}`, nil))
+		proxy := newTestProxy(t, testConfig(), backend)
+		rec := proxy.send(t, proxy.mux(), http.MethodGet, "/health", nil,
+			http.Header{"Accept-Encoding": []string{"gzip"}})
+		if rec.Code != http.StatusOK {
+			t.Errorf("status: want 200, got %d", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("Content-Encoding of the health answer: want none, got %q", got)
+		}
+		proxy.assertNoBackendRequest(t)
+	})
+}
+
+// unknownLengthReader hides the length of the bytes it reads, so that the HTTP client of a test
+// sends them with the chunked framing a client uses when it knows no length in advance.
+type unknownLengthReader struct {
+	io.Reader
+}
+
+// TestChunkedRequestBodyNormalized covers the framing of the request the proxy sends the backend: a
+// fixed JSON route materialises the body it forwards, so the chunked framing the client sent its own
+// body with is gone and the backend is asked for that body at its length.
+func TestChunkedRequestBodyNormalized(t *testing.T) {
+	// postChunked sends body to url with an unknown length, which the client of the test sends
+	// chunked, and returns the answer.
+	postChunked := func(t *testing.T, url, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, url, unknownLengthReader{Reader: strings.NewReader(body)})
+		if err != nil {
+			t.Fatalf("build the request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
+		if err != nil {
+			t.Fatalf("post to %s: %v", url, err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	for _, route := range jsonRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+			proxy := newTestProxy(t, testConfig(), backend)
+			server := newProxyServer(t, proxy)
+
+			resp := postChunked(t, server.URL+route.path, route.body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status: want 200, got %d", resp.StatusCode)
+			}
+			received := backend.last(t)
+			if got := received.TransferEncoding; len(got) != 0 {
+				t.Errorf("Transfer-Encoding of the backend request: want none, got %v", got)
+			}
+			if got := received.Header.Get("Transfer-Encoding"); got != "" {
+				t.Errorf("Transfer-Encoding header of the backend request: want none, got %q", got)
+			}
+			if want := int64(len(received.Body)); received.ContentLength != want {
+				t.Errorf("Content-Length of the backend request: want the length of the body %d, got %d",
+					want, received.ContentLength)
+			}
+			if want := strconv.Itoa(len(received.Body)); received.Header.Get("Content-Length") != want {
+				t.Errorf("Content-Length header of the backend request: want %s, got %q",
+					want, received.Header.Get("Content-Length"))
+			}
+			if got := proxy.sentBody(t)["model"]; got != testServedModel {
+				t.Errorf("model: want the served model %q, got %v", testServedModel, got)
 			}
 		})
 	}
+
+	// The catch-all forwards the body as it came, framing included: the chunked request above is
+	// the one a client sends, and the fixed routes are the ones that normalize it.
+	t.Run("the catch-all keeps the client's framing", func(t *testing.T) {
+		backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+		proxy := newTestProxy(t, testConfig(), backend)
+		server := newProxyServer(t, proxy)
+
+		if resp := postChunked(t, server.URL+"/upload", "raw payload"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("status: want 200, got %d", resp.StatusCode)
+		}
+		received := backend.last(t)
+		if got := received.TransferEncoding; len(got) != 1 || got[0] != "chunked" {
+			t.Errorf("Transfer-Encoding of the backend request: want the client's chunked framing, got %v", got)
+		}
+		if got := string(received.Body); got != "raw payload" {
+			t.Errorf("body: want %q, got %q", "raw payload", got)
+		}
+	})
+}
+
+// TestStreamingDropsContentLength covers a backend stream that declares its own Content-Length: the
+// events are rewritten as they pass, so the length the backend declared says nothing about the one
+// the client receives, and the stale header is dropped rather than cutting the relayed stream short.
+// The client gets every event the backend sent, its last [DONE] included.
+func TestStreamingDropsContentLength(t *testing.T) {
+	// A virtual model name longer than the served one, so that the rewritten stream is longer than
+	// the stream the backend declared the length of: a rewrite can lengthen a stream as it can
+	// shorten it, and neither length is the backend's.
+	cfg := testConfig()
+	cfg.VirtualModelPrefix = strings.Repeat("p", 40)
+	virtualModel := cfg.VirtualModelPrefix
+
+	stream := streamChunk(testServedModel, testServedModel) + "data: [DONE]\n\n"
+	relayed := streamChunk(virtualModel, testServedModel) + "data: [DONE]\n\n"
+
+	backend := newTestBackend(t, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(stream)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, stream)
+	})
+	proxy := newTestProxy(t, cfg, backend)
+	// A server of the proxy's own: net/http enforces the Content-Length a handler declares, so a
+	// stale one cuts the answer the client reads.
+	server := newProxyServer(t, proxy)
+
+	resp, err := (&http.Client{Transport: &http.Transport{}}).Post(server.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"`+virtualModel+`","messages":[],"stream":true}`))
+	if err != nil {
+		t.Fatalf("post to the proxy: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: want 200, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length of the client answer: want none, got %q", got)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the stream the client got: %v", err)
+	}
+	if got := string(body); got != relayed {
+		t.Errorf("stream:\nwant %q\ngot  %q", relayed, got)
+	}
+}
+
+// truncatedBody yields the bytes it was given and then fails as a body cut short does.
+type truncatedBody struct {
+	remaining []byte
+	err       error
+}
+
+func (b *truncatedBody) Read(p []byte) (int, error) {
+	if len(b.remaining) == 0 {
+		return 0, b.err
+	}
+	n := copy(p, b.remaining)
+	b.remaining = b.remaining[n:]
+	return n, nil
+}
+
+func (b *truncatedBody) Close() error { return nil }
+
+// TestTruncatedRequestBodyReturnsBadRequest covers a client request body that ends before the length
+// it declared: the fixed JSON POST routes answer 400 and ask the backend nothing. A body over the
+// limit stays the 413 of TestRequestBodyLimit, and a backend answer the proxy cannot read stays the
+// 500 of TestBackendTransportFailure.
+func TestTruncatedRequestBodyReturnsBadRequest(t *testing.T) {
+	for _, route := range jsonRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+			body := &truncatedBody{remaining: []byte(route.body[:len(route.body)/2]), err: io.ErrUnexpectedEOF}
+			rec := proxy.send(t, route.handler(proxy), route.method, route.path, body, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			proxy.assertNoBackendRequest(t)
+		})
+	}
+
+	// The same failure over a connection: a client declares a Content-Length, sends less than it
+	// declared, and ends its side of the connection.
+	t.Run("a body cut off on the wire", func(t *testing.T) {
+		backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+		proxy := newTestProxy(t, testConfig(), backend)
+		server := newProxyServer(t, proxy)
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial the proxy: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		body := `{"model":"` + testPrefix + `","messages":[]}`
+		_, err = io.WriteString(conn, "POST /v1/chat/completions HTTP/1.1\r\n"+
+			"Host: backend.test\r\nContent-Type: application/json\r\n"+
+			"Content-Length: "+strconv.Itoa(len(body)+10)+"\r\n\r\n"+body)
+		if err != nil {
+			t.Fatalf("write the truncated request: %v", err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatalf("end the client side of the connection: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read the answer of the proxy: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("status: want 400, got %d", resp.StatusCode)
+		}
+		proxy.assertNoBackendRequest(t)
+	})
+}
+
+// measuredBody yields the bytes it holds and counts the times it is closed, so that a test can tell
+// the upstream body of a response the proxy refused from one it merely stopped reading.
+type measuredBody struct {
+	reader io.Reader
+	mu     sync.Mutex
+	closes int
+}
+
+func (b *measuredBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
+
+func (b *measuredBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closes++
+	return nil
+}
+
+// closeCount returns how many times the body was closed.
+func (b *measuredBody) closeCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closes
+}
+
+// responseTransport answers every request with a status and a body of its own, without a backend.
+type responseTransport struct {
+	status int
+	body   func() io.ReadCloser
+}
+
+func (t responseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: t.status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       t.body(),
+		Request:    req,
+	}, nil
+}
+
+// TestResponseBodyLimitConstant pins the cap of the backend response bodies the proxy reads into
+// memory: the 100 MiB the request bodies are capped at.
+func TestResponseBodyLimitConstant(t *testing.T) {
+	if maxResponseBodySize != 100<<20 {
+		t.Errorf("the response body limit: want 100 MiB (%d bytes), got %d bytes", 100<<20, maxResponseBodySize)
+	}
+}
+
+// TestResponseBodyLimit covers the cap of the backend response bodies the proxy reads into memory: a
+// body over it is closed at the upstream and the client answered 502 with the proxy's JSON error,
+// never a partial upstream body. A body within the cap is relayed as it is, and a stream, which the
+// proxy relays as it arrives, is not bounded by the cap at all.
+func TestResponseBodyLimit(t *testing.T) {
+	// The cap of a test, small enough that a body over it is a few dozen bytes long, and the
+	// marker at the head of those bodies, so that a partial relay would be visible.
+	const (
+		limit  = 64
+		marker = "upstream-body-must-not-be-forwarded"
+	)
+	// overCapBody returns a body longer than the limit, the marker first.
+	overCapBody := `{"pad":"` + marker + `"` + strings.Repeat("x", limit) + `"}`
+
+	// refuse drives one over-cap answer through handler, and checks the client was answered 502
+	// with the proxy's own error and none of the upstream body, and that the upstream body was
+	// closed.
+	refuse := func(t *testing.T, status int, send func(*testProxy) *httptest.ResponseRecorder) {
+		t.Helper()
+		body := &measuredBody{reader: strings.NewReader(overCapBody)}
+		client := &http.Client{Transport: responseTransport{status: status, body: func() io.ReadCloser { return body }}}
+		proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+		proxy.limits.response = limit
+		rec := send(proxy)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status: want 502, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), marker) {
+			t.Errorf("body: want no part of the upstream body, got %s", rec.Body.String())
+		}
+		errorBody := decodeObject(t, rec.Body.String())
+		errorObject, isObject := errorBody["error"].(map[string]any)
+		if !isObject {
+			t.Fatalf("error: want an object, got %v", errorBody["error"])
+		}
+		if got := errorObject["type"]; got != http.StatusText(http.StatusBadGateway) {
+			t.Errorf("error.type: want %q, got %v", http.StatusText(http.StatusBadGateway), got)
+		}
+		assertNumber(t, "error.code", errorObject["code"], http.StatusBadGateway)
+		if got := body.closeCount(); got == 0 {
+			t.Error("the upstream body: want it closed, it was not")
+		}
+	}
+
+	for _, route := range jsonRoutes() {
+		t.Run(route.name+"/a success body over the cap", func(t *testing.T) {
+			refuse(t, http.StatusOK, func(proxy *testProxy) *httptest.ResponseRecorder {
+				return proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+			})
+		})
+		t.Run(route.name+"/an error body over the cap", func(t *testing.T) {
+			refuse(t, http.StatusBadRequest, func(proxy *testProxy) *httptest.ResponseRecorder {
+				return proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+			})
+		})
+	}
+
+	t.Run("a models answer over the cap", func(t *testing.T) {
+		refuse(t, http.StatusOK, func(proxy *testProxy) *httptest.ResponseRecorder {
+			return proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil)
+		})
+	})
+
+	// A body of exactly the limit is within it: the cap refuses what is over it, not what reaches it.
+	t.Run("a body within the cap is relayed", func(t *testing.T) {
+		answer := `{"count":1}` + strings.Repeat(" ", limit-len(`{"count":1}`))
+		body := &measuredBody{reader: strings.NewReader(answer)}
+		client := &http.Client{Transport: responseTransport{status: http.StatusOK, body: func() io.ReadCloser { return body }}}
+		proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+		proxy.limits.response = limit
+		rec := proxy.postRaw(t, proxy.tokenize(), "/tokenize",
+			`{"model":"`+testPrefix+`","prompt":"hello"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Body.String(); got != answer {
+			t.Errorf("body: want %q, got %q", answer, got)
+		}
+	})
+
+	// A stream is relayed as it arrives, not read into memory: the cap does not bound it.
+	t.Run("a stream is not bounded by the cap", func(t *testing.T) {
+		events := streamChunk(testServedModel, testServedModel)
+		backend := newTestBackend(t, sseResponder(events))
+		proxy := newTestProxy(t, testConfig(), backend)
+		proxy.limits.response = limit
+		rec := proxy.postRaw(t, proxy.chat(), "/v1/chat/completions",
+			`{"model":"`+testPrefix+`","messages":[],"stream":true}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if got, want := rec.Body.String(), streamChunk(testPrefix, testServedModel); got != want {
+			t.Errorf("stream:\nwant %q\ngot  %q", want, got)
+		}
+	})
 }

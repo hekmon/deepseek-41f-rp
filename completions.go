@@ -85,12 +85,12 @@ func applyResponsesEffortOrAnswer(w http.ResponseWriter, r *http.Request, data m
 // name for the served one and writes the effort, sampling and reasoning members the
 // virtual model calls for.
 func chatCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	logger *slog.Logger, modifiedRequests *atomic.Int64, bodyLimit int64) http.HandlerFunc {
+	logger *slog.Logger, modifiedRequests *atomic.Int64, limits bodyLimits) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, bodyLimit)
+		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
@@ -115,7 +115,7 @@ func chatCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, p
 		}
 		logRewrittenRequestBody(ctx, logger, requestBody)
 		modifiedRequests.Add(1)
-		outResp := sendUpstream(w, r, httpCli, target, requestBody, stream, logger)
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
 		if outResp == nil {
 			return
 		}
@@ -123,6 +123,7 @@ func chatCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, p
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return rewriteChatResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixChatSSEEvent(event, profile.Name, logger) },
+			limits.response,
 			logger,
 		)
 	}
@@ -133,12 +134,12 @@ func chatCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, p
 // Responses carry their reasoning effort in the reasoning object, which is the only effort
 // member the backend of this endpoint honours.
 func responsesHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	logger *slog.Logger, modifiedRequests *atomic.Int64, bodyLimit int64) http.HandlerFunc {
+	logger *slog.Logger, modifiedRequests *atomic.Int64, limits bodyLimits) http.HandlerFunc {
 	offWireValue := cfg.offWireValue()
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, bodyLimit)
+		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
@@ -161,7 +162,7 @@ func responsesHandler(httpCli *http.Client, target *url.URL, cfg Config, profile
 		}
 		logRewrittenRequestBody(ctx, logger, requestBody)
 		modifiedRequests.Add(1)
-		outResp := sendUpstream(w, r, httpCli, target, requestBody, stream, logger)
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
 		if outResp == nil {
 			return
 		}
@@ -169,6 +170,7 @@ func responsesHandler(httpCli *http.Client, target *url.URL, cfg Config, profile
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixResponsesSSEEvent(event, profile.Name, logger) },
+			limits.response,
 			logger,
 		)
 	}
@@ -178,11 +180,11 @@ func responsesHandler(httpCli *http.Client, target *url.URL, cfg Config, profile
 // chat template and have no reasoning channel, so the proxy only validates the virtual model
 // name, swaps it for the served one, and fixes the model name in the response.
 func legacyCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	logger *slog.Logger, modifiedRequests *atomic.Int64, bodyLimit int64) http.HandlerFunc {
+	logger *slog.Logger, modifiedRequests *atomic.Int64, limits bodyLimits) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, bodyLimit)
+		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
@@ -201,7 +203,7 @@ func legacyCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config,
 		}
 		logRewrittenRequestBody(ctx, logger, requestBody)
 		modifiedRequests.Add(1)
-		outResp := sendUpstream(w, r, httpCli, target, requestBody, stream, logger)
+		outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
 		if outResp == nil {
 			return
 		}
@@ -209,6 +211,7 @@ func legacyCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config,
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixModelNameInSSE(event, profile.Name, logger) },
+			limits.response,
 			logger,
 		)
 	}

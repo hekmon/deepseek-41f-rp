@@ -30,6 +30,15 @@ const (
 	statusInterval = 10 * time.Second
 )
 
+// sanitizedHeaders are the request headers whose value the request logger replaces with
+// "<redacted>" before logging: the middleware's defaults (Authorization, Proxy-Authorization and
+// Cookie) and the API key headers a client of local inference servers carries. Every other
+// header is logged as it came.
+func sanitizedHeaders() []string {
+	headers := append([]string(nil), httplog.DefaultSanitizeHeaders...)
+	return append(headers, "X-Api-Key", "Api-Key")
+}
+
 // newHTTPLogger returns the request logger of the proxy: the middleware of the router, which logs
 // every request with the request ID its handlers read, and dumps the request and response bodies
 // at the COMPLETE log level up to maxLoggedBodyBytes.
@@ -38,6 +47,7 @@ func newHTTPLogger(logger *slog.Logger) *httplog.Logger {
 		RequestDumpLogLevel:  COMPLETE,
 		ResponseDumpLogLevel: COMPLETE,
 		BodyMaxRead:          maxLoggedBodyBytes,
+		SanitizeHeaders:      sanitizedHeaders(),
 	})
 }
 
@@ -45,25 +55,25 @@ func newHTTPLogger(logger *slog.Logger) *httplog.Logger {
 // model names. The handlers log through logger and count the requests they rewrote in
 // modifiedRequests.
 func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	virtualModels []string, httplogger *httplog.Logger, logger *slog.Logger,
+	virtualModels []string, limits bodyLimits, httplogger *httplog.Logger, logger *slog.Logger,
 	modifiedRequests *atomic.Int64) *http.ServeMux {
 	mux := http.NewServeMux()
 	// Explicit handlers for POST paths that need transformation
 	mux.HandleFunc("POST /tokenize", httplogger.LogFunc(
-		tokenizeHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
+		tokenizeHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, limits),
 	))
 	mux.HandleFunc("POST /v1/responses", httplogger.LogFunc(
-		responsesHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
+		responsesHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, limits),
 	))
 	mux.HandleFunc("POST /v1/chat/completions", httplogger.LogFunc(
-		chatCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
+		chatCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, limits),
 	))
 	mux.HandleFunc("POST /v1/completions", httplogger.LogFunc(
-		legacyCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, maxRequestBodySize),
+		legacyCompletionsHandler(httpCli, target, cfg, profiles, logger, modifiedRequests, limits),
 	))
 	// Models endpoint handler (enriches backend models with virtual model names)
 	mux.HandleFunc("GET /v1/models", httplogger.LogFunc(
-		modelsHandler(httpCli, target, cfg, profiles, virtualModels, logger),
+		modelsHandler(httpCli, target, cfg, profiles, virtualModels, limits, logger),
 	))
 	// Health check endpoint (not logged)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -106,8 +116,10 @@ func main() {
 // runProxy serves the proxy configured by cfg, logging to logs, until ctx is done. The steps of
 // the startup run in order, a failure returning its error before anything tells systemd the proxy
 // is ready: the notifier is taken first, so that nothing started inherits NOTIFY_SOCKET, then the
-// logs open, the HTTP client and the listener are made, and the server serves.
-func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
+// logs open, the HTTP client and the listener are made, and the server serves. restoreSignals,
+// when not nil, is what gives the process its default signal handling back once the graceful
+// shutdown started; see serve.
+func runProxy(ctx context.Context, logs io.Writer, cfg Config, restoreSignals func()) error {
 	// before anything inherits the environment it names the socket in
 	notifier := takeNotifySocket()
 
@@ -122,14 +134,16 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	// Warn if COMPLETE log level is enabled: the level is parsed as everywhere else, so every
 	// accepted spelling of it warns.
 	if logLevel == COMPLETE {
-		logger.Warn("COMPLETE log level enabled - original request, rewritten request and response bodies up to 64 KiB will be logged, including potentially sensitive data",
+		logger.Warn("COMPLETE log level enabled - request header values outside the sanitized list and original request, rewritten request and response bodies up to 64 KiB will be logged, including potentially sensitive data",
 			slog.Int("max_logged_body_bytes", maxLoggedBodyBytes),
 			slog.String("log_level", cfg.LogLevel),
 		)
 	}
 	backendURL, err := url.Parse(cfg.Target)
 	if err != nil {
-		return fmt.Errorf("failed to parse the backend URL: %w", err)
+		// What the parser could not read it would name, credentials and all: the message stays
+		// about the configuration, not about what it holds.
+		return errors.New("failed to parse the backend URL")
 	}
 
 	// Define HTTP handlers and middleware
@@ -141,8 +155,8 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to build the HTTP client: %w", err)
 	}
-	server := newServer(newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger,
-		logger, &modifiedRequests), cfg, logger)
+	server := newServer(newServeMux(httpClient, backendURL, cfg, profiles, virtualModels,
+		defaultBodyLimits(), httplogger, logger, &modifiedRequests), cfg, logger)
 	// Listening is the last step of the startup: a port already taken fails it here, before
 	// anything tells systemd the proxy is ready.
 	listener, err := net.Listen("tcp", listenAddress(cfg.Listen, cfg.Port))
@@ -155,7 +169,7 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 		slog.String("version", version.String()),
 		slog.String("listen", cfg.Listen),
 		slog.Int("port", cfg.Port),
-		slog.String("target", backendURL.String()),
+		slog.String("target", backendURL.Redacted()),
 		slog.String("served_model", cfg.ServedModelName),
 		slog.String("virtual_model_prefix", cfg.VirtualModelPrefix),
 		slog.Bool("extended_models", cfg.EnableExtendedModels),
@@ -163,7 +177,7 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 		slog.Bool("chat_reasoning_effort", cfg.ChatReasoningEffort),
 		slog.Int("virtual_models", len(virtualModels)),
 	)
-	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests, statusInterval)
+	return serve(ctx, logger, listener, notifier, server, httplogger, &modifiedRequests, statusInterval, restoreSignals)
 }
 
 // listenAddress returns the address the proxy listens on: the host and port of the configuration,
@@ -194,8 +208,12 @@ func newServer(handler http.Handler, cfg Config, logger *slog.Logger) *http.Serv
 // status while serving (see runStatus), and stopping before the in-flight requests are drained: the
 // listener is closed at once, and Shutdown gets stopTimeout to let the requests under way end
 // before the remaining connections are cut. interval is how often runStatus renders the status line.
+// restoreSignals, when not nil, is called as the drain starts, before anything is logged about it:
+// the signal that stopped the proxy has done its work, so the handling it needed is given back and a
+// second signal ends the process at once instead of waiting for the drain.
 func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, notifier notifier, server *http.Server,
-	httplogger *httplog.Logger, modifiedRequests *atomic.Int64, interval time.Duration) error {
+	httplogger *httplog.Logger, modifiedRequests *atomic.Int64, interval time.Duration,
+	restoreSignals func()) error {
 	served := make(chan error, 1)
 	go func() {
 		served <- server.Serve(listener)
@@ -231,6 +249,12 @@ func serve(ctx context.Context, logger *slog.Logger, listener net.Listener, noti
 	// requests in flight drain.
 	if err := notifier.notify("STOPPING=1"); err != nil {
 		logger.Warn("failed to tell systemd the proxy is stopping", "error", err)
+	}
+	// The signal the drain was started by has done its work: the process gets its default signal
+	// handling back, so that a second signal ends it at once instead of waiting for the requests in
+	// flight to end.
+	if restoreSignals != nil {
+		restoreSignals()
 	}
 	logger.Info("shutting down HTTP server...",
 		slog.Duration("grace_period", stopTimeout),

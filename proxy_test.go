@@ -90,9 +90,12 @@ type recordedRequest struct {
 	Host   string
 	Header http.Header
 	Body   []byte
-	// BodyLength is how many bytes the backend read from the request body. A backend built
-	// by newDiscardBackend keeps no body bytes, only this length.
-	BodyLength int
+	// ContentLength is the Content-Length the backend received, -1 when the request declared
+	// none.
+	ContentLength int64
+	// TransferEncoding is the Transfer-Encoding the backend received: a chunked request
+	// carries one, a request of a declared length carries none.
+	TransferEncoding []string
 }
 
 // testBackend is a hermetic stand-in for a backend: it records every request it receives
@@ -102,53 +105,28 @@ type testBackend struct {
 	received []recordedRequest
 	respond  func(w http.ResponseWriter)
 	server   *httptest.Server
-	keepBody bool
 }
 
 func newTestBackend(t *testing.T, respond func(w http.ResponseWriter)) *testBackend {
 	t.Helper()
-	return newRecordingBackend(t, respond, true)
-}
-
-// newDiscardBackend answers every request with HTTP 200 and records only the length of
-// the body it received, so a test can send a body too large to keep in memory.
-func newDiscardBackend(t *testing.T) *testBackend {
-	t.Helper()
-	return newRecordingBackend(t, func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"object":"list"}`)
-	}, false)
-}
-
-func newRecordingBackend(t *testing.T, respond func(w http.ResponseWriter), keepBody bool) *testBackend {
-	t.Helper()
-	backend := &testBackend{respond: respond, keepBody: keepBody}
+	backend := &testBackend{respond: respond}
 	backend.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		record := recordedRequest{
-			Method:      r.Method,
-			Path:        r.URL.Path,
-			EscapedPath: r.URL.EscapedPath(),
-			Query:       r.URL.RawQuery,
-			Host:        r.Host,
-			Header:      r.Header.Clone(),
+			Method:           r.Method,
+			Path:             r.URL.Path,
+			EscapedPath:      r.URL.EscapedPath(),
+			Query:            r.URL.RawQuery,
+			Host:             r.Host,
+			Header:           r.Header.Clone(),
+			ContentLength:    r.ContentLength,
+			TransferEncoding: r.TransferEncoding,
 		}
-		if keepBody {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			record.Body = body
-			record.BodyLength = len(body)
-		} else {
-			length, err := io.Copy(io.Discard, r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			record.BodyLength = int(length)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
+		record.Body = body
 		backend.record(record)
 		backend.respond(w)
 	}))
@@ -236,8 +214,9 @@ type testProxy struct {
 	// routing table, built from it as the server builds it.
 	logger     *slog.Logger
 	httplogger *httplog.Logger
-	// bodyLimit is the largest request body the JSON POST routes read.
-	bodyLimit int64
+	// limits are the caps of the bodies the handlers read: the request bodies of the JSON POST
+	// routes and the backend response bodies read into memory.
+	limits bodyLimits
 }
 
 func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
@@ -281,7 +260,7 @@ func newProxyFor(t *testing.T, cfg Config, client *http.Client, target *url.URL,
 		target:           target,
 		backend:          backend,
 		logger:           testLogger(),
-		bodyLimit:        maxRequestBodySize,
+		limits:           defaultBodyLimits(),
 	}
 	proxy.httplogger = newHTTPLogger(proxy.logger)
 	return proxy
@@ -296,30 +275,39 @@ func (p *testProxy) logsTo(logs io.Writer, level slog.Level) *testProxy {
 }
 
 func (p *testProxy) chat() http.HandlerFunc {
-	return chatCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
+	return chatCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.limits)
 }
 
 func (p *testProxy) responses() http.HandlerFunc {
-	return responsesHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
+	return responsesHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.limits)
 }
 
 func (p *testProxy) completions() http.HandlerFunc {
-	return legacyCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
+	return legacyCompletionsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.limits)
 }
 
 func (p *testProxy) tokenize() http.HandlerFunc {
-	return tokenizeHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.bodyLimit)
+	return tokenizeHandler(p.httpCli, p.target, p.cfg, p.profiles, p.logger, p.modifiedRequests, p.limits)
 }
 
 func (p *testProxy) models() http.HandlerFunc {
-	return modelsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.logger)
+	return modelsHandler(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.limits, p.logger)
 }
 
 // mux returns the proxy routing table exactly as the server installs it, behind the request
 // logger the server installs.
 func (p *testProxy) mux() *http.ServeMux {
-	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.httplogger,
-		p.logger, p.modifiedRequests)
+	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, p.limits,
+		p.httplogger, p.logger, p.modifiedRequests)
+}
+
+// newProxyServer serves the routing table of a proxy over a real loopback listener, so that a test
+// drives the proxy as a client does, the framing of its requests and of its answers included.
+func newProxyServer(t *testing.T, proxy *testProxy) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(proxy.mux())
+	t.Cleanup(server.Close)
+	return server
 }
 
 // send runs one request through a handler and returns the recorder.
@@ -438,6 +426,18 @@ func assertAbsent(t *testing.T, where string, object map[string]any, members ...
 			t.Errorf("%s: %s must be absent, got %v", where, member, value)
 		}
 	}
+}
+
+// streamChunk returns one SSE event whose JSON payload carries the members the three completion
+// routes rewrite: the top-level model member of a chat or completions chunk and the response model
+// member of a responses event. Each route rewrites its own member only, leaving the other as the
+// backend sent it.
+func streamChunk(model, responseModel string) string {
+	return "data: " + marshalJSONNoTest(map[string]any{
+		"id":       "chunk-1",
+		"model":    model,
+		"response": map[string]any{"id": "resp-1", "model": responseModel},
+	}) + "\n\n"
 }
 
 // sseEvents splits a relayed event stream into its events, each without its terminator.

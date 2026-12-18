@@ -22,6 +22,7 @@ func passthroughHandler(httpCli *http.Client, target *url.URL, logger *slog.Logg
 		outreq := r.Clone(ctx)
 		rewriteRequestURL(outreq, target)
 		stripHopByHopHeaders(outreq)
+		requestIdentityEncoding(outreq)
 		outreq.RequestURI = "" // Clear RequestURI for client request
 		// Send the request
 		outResp, err := httpCli.Do(outreq)

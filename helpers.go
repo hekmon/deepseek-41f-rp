@@ -58,6 +58,23 @@ const maxRequestBodySize = 100 << 20 // 100 MB
 // without proper event delimiters.
 const maxSSEEventSize = 10 << 20 // 10 MB
 
+// maxResponseBodySize is the maximum allowed size of a backend response body the proxy reads
+// into memory (100 MB). A streaming or passthrough answer is not read into memory and is not
+// bounded by it.
+const maxResponseBodySize = 100 << 20 // 100 MB
+
+// bodyLimits are the caps of the JSON bodies the proxy handles: the request bodies of the four
+// JSON POST routes, and the backend response bodies read into memory.
+type bodyLimits struct {
+	request  int64
+	response int64
+}
+
+// defaultBodyLimits returns the caps the proxy serves with.
+func defaultBodyLimits() bodyLimits {
+	return bodyLimits{request: maxRequestBodySize, response: maxResponseBodySize}
+}
+
 // hopByHopHeaders lists headers that must not be forwarded by proxies (RFC 7230 §6.1)
 var hopByHopHeaders = []string{
 	"Connection",
@@ -127,14 +144,56 @@ func writeErrorResponse(w http.ResponseWriter, statusCode int, message string, l
 	}
 }
 
-// readBodyStatusCode returns the appropriate HTTP status code for a body read error.
-// Returns 413 for MaxBytesError, 500 for everything else.
+// readBodyStatusCode returns the HTTP status code the proxy answers a client request body it
+// could not read with. A body over the limit is 413, as it is on any server; a body that could
+// not be read at all — one cutting short before the length it declared, or a connection dropped
+// mid-body — is the client's own failure, and 400. A failure to read the backend's answer is a
+// different matter, and the code that reads it answers its own way.
 func readBodyStatusCode(err error) int {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		return http.StatusRequestEntityTooLarge
 	}
-	return http.StatusInternalServerError
+	return http.StatusBadRequest
+}
+
+// errResponseBodyTooLarge reports a backend response body over the cap the proxy reads into
+// memory.
+var errResponseBodyTooLarge = errors.New("backend response body is over the size limit")
+
+// readBackendBody reads a backend response body into memory, up to limit bytes. It reads at most
+// limit+1 bytes, so a body within the limit comes back whole and one over it is detected without
+// buffering the rest of it: such a body is closed here, and reported as errResponseBodyTooLarge.
+// Any other read error is returned as it is, the body staying the caller's to close.
+func readBackendBody(body io.ReadCloser, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		_ = body.Close()
+		return nil, errResponseBodyTooLarge
+	}
+	return data, nil
+}
+
+// readRelayedBody reads a backend response body the proxy relays or rewrites, within limit bytes,
+// answering the client itself and reporting false when the body cannot be relayed: a body over
+// the limit is a 502, and a read failure the 500 of a backend answer the proxy could not use.
+func readRelayedBody(ctx context.Context, w http.ResponseWriter, body io.ReadCloser, limit int64,
+	logger *slog.Logger) ([]byte, bool) {
+	responseBody, err := readBackendBody(body, limit)
+	if err == nil {
+		return responseBody, true
+	}
+	if errors.Is(err, errResponseBodyTooLarge) {
+		logger.Error("backend response body is over the size limit", slog.Int64("limit", limit))
+		httpError(ctx, w, http.StatusBadGateway, logger)
+		return nil, false
+	}
+	logger.Error("failed to read response body", slog.String("error", err.Error()))
+	httpError(ctx, w, http.StatusInternalServerError, logger)
+	return nil, false
 }
 
 // parseJSONObject parses a body that must be a single JSON object. Numbers stay
@@ -184,15 +243,22 @@ func transportErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
+// requestIdentityEncoding makes an outbound request ask the backend for its answer as it is.
+// The proxy rewrites the JSON members of what it relays and compresses nothing itself, so a
+// compressed answer would be one it cannot read: whatever encoding the client asked for is
+// replaced rather than forwarded.
+func requestIdentityEncoding(req *http.Request) {
+	req.Header.Set("Accept-Encoding", "identity")
+}
+
 // sendUpstream sends the materialised request body to the backend for the four fixed POST
-// routes, each of which the router matched against its one literal pattern. A streaming
-// request drops the client's Accept-Encoding header instead of forwarding it: the proxy
-// rewrites the events of the stream as they pass, so the compression must be one the
-// transport negotiates itself and undoes on the way back, which gzip is. On a transport
-// error it answers the client itself and returns nil: 502 when the connection was refused,
-// 500 for any other transport error.
+// routes, each of which the router matched against its one literal pattern. The body the client
+// sent is replaced by the rewritten one, of a length the proxy knows itself, so the framing the
+// client used for its own body no longer describes what is sent. On a transport error it answers
+// the client itself and returns nil: 502 when the connection was refused, 500 for any other
+// transport error.
 func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, target *url.URL,
-	requestBody []byte, stream bool, logger *slog.Logger) *http.Response {
+	requestBody []byte, logger *slog.Logger) *http.Response {
 	ctx := r.Context()
 	outreq := r.Clone(ctx)
 	// The router matched the fixed pattern against the decoded path, so the decoded path is
@@ -201,11 +267,12 @@ func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, 
 	outreq.URL.RawPath = ""
 	rewriteRequestURL(outreq, target)
 	stripHopByHopHeaders(outreq)
-	if stream {
-		outreq.Header.Del("Accept-Encoding")
-	}
+	requestIdentityEncoding(outreq)
 	outreq.Body = io.NopCloser(bytes.NewReader(requestBody))
 	outreq.ContentLength = int64(len(requestBody))
+	// A chunked client request carried its framing in TransferEncoding, which the rewritten body
+	// no longer has: the length above is what the backend is told.
+	outreq.TransferEncoding = nil
 	outreq.RequestURI = ""
 	outResp, err := httpCli.Do(outreq)
 	if err != nil {
@@ -254,11 +321,13 @@ func relayStream(w http.ResponseWriter, resp *http.Response, logger *slog.Logger
 	}
 }
 
-// relayJSONResponse writes a backend response of the completion routes to the client.
-// Errors are relayed with their status, headers and body. A streaming success response is
-// rewritten event by event; any other success response body is rewritten as a whole.
+// relayJSONResponse writes a backend response of the completion routes to the client. Errors
+// are relayed with their status, headers and body. A streaming success response is rewritten
+// event by event; any other response body is read into memory, within limit bytes, and a
+// success one is rewritten as a whole.
 func relayJSONResponse(ctx context.Context, w http.ResponseWriter, outResp *http.Response, stream bool,
-	rewriteBody func([]byte) []byte, rewriteEvent func([]byte) []byte, logger *slog.Logger) {
+	rewriteBody func([]byte) []byte, rewriteEvent func([]byte) []byte, limit int64,
+	logger *slog.Logger) {
 	if !isSuccess(outResp.StatusCode) {
 		if stream {
 			logger.Warn("backend returned an error for a streaming request, relaying it as it is",
@@ -268,10 +337,8 @@ func relayJSONResponse(ctx context.Context, w http.ResponseWriter, outResp *http
 		}
 		logger.Warn("backend returned an error, relaying it as it is",
 			slog.Int("status", outResp.StatusCode))
-		responseBody, err := io.ReadAll(outResp.Body)
-		if err != nil {
-			logger.Error("failed to read response body", slog.String("error", err.Error()))
-			httpError(ctx, w, http.StatusInternalServerError, logger)
+		responseBody, ok := readRelayedBody(ctx, w, outResp.Body, limit, logger)
+		if !ok {
 			return
 		}
 		relayBody(w, outResp, responseBody, logger)
@@ -279,16 +346,18 @@ func relayJSONResponse(ctx context.Context, w http.ResponseWriter, outResp *http
 	}
 	if stream {
 		copyHeaders(w, outResp)
+		// The events are rewritten as they pass, so the length the backend declared for its own
+		// stream describes neither the bytes the client receives nor their number: kept, a stale
+		// Content-Length would cut the relayed stream short.
+		w.Header().Del("Content-Length")
 		w.WriteHeader(outResp.StatusCode)
 		if err := streamResponse(w, outResp.Body, rewriteEvent); err != nil {
 			logger.Error("failed to stream response", slog.String("error", err.Error()))
 		}
 		return
 	}
-	responseBody, err := io.ReadAll(outResp.Body)
-	if err != nil {
-		logger.Error("failed to read response body", slog.String("error", err.Error()))
-		httpError(ctx, w, http.StatusInternalServerError, logger)
+	responseBody, ok := readRelayedBody(ctx, w, outResp.Body, limit, logger)
+	if !ok {
 		return
 	}
 	relayBody(w, outResp, rewriteBody(responseBody), logger)

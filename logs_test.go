@@ -307,7 +307,7 @@ func TestCompleteLogLevelWarning(t *testing.T) {
 			cfg.Port = occupiedPort(t)
 			cfg.Target = "http://127.0.0.1:8000"
 			cfg.LogLevel = tt.level
-			if err := runProxy(context.Background(), logs, cfg); err == nil {
+			if err := runProxy(context.Background(), logs, cfg, nil); err == nil {
 				t.Fatal("runProxy: want the startup to fail on the bound port, got no error")
 			}
 			if got := strings.Contains(logs.String(), "COMPLETE log level enabled"); got != tt.warns {
@@ -317,6 +317,7 @@ func TestCompleteLogLevelWarning(t *testing.T) {
 				return
 			}
 			for _, want := range []string{
+				"request header values outside the sanitized list",
 				"original request, rewritten request and response bodies up to 64 KiB",
 				"log_level=" + tt.level,
 				"max_logged_body_bytes=" + strconv.Itoa(maxLoggedBodyBytes),
@@ -432,10 +433,7 @@ func TestHandlerLogEvents(t *testing.T) {
 	})
 
 	t.Run("a streaming event rewrite", func(t *testing.T) {
-		events := []string{"data: " + marshalJSONNoTest(map[string]any{
-			"model": testServedModel, "id": "chunk-1",
-		}) + "\n\n"}
-		proxy, logs := loggingProxy(t, sseResponder(events...))
+		proxy, logs := loggingProxy(t, sseResponder(streamChunk(testServedModel, testServedModel)))
 		rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
 			map[string]any{"model": testPrefix, "messages": []any{}, "stream": true})
 		if rec.Code != http.StatusOK {
@@ -444,6 +442,66 @@ func TestHandlerLogEvents(t *testing.T) {
 		hasLine(t, logs, "level=DEBUG", `msg="fixing model name in streaming event"`,
 			"original="+testServedModel, "replacement="+testPrefix)
 	})
+}
+
+// TestSensitiveHeadersRedacted covers the request headers whose value the request logger redacts: the
+// API key headers and the ones the middleware redacts by default reach no log line, at INFO as at
+// COMPLETE, while an ordinary header is still logged as it came.
+func TestSensitiveHeadersRedacted(t *testing.T) {
+	// One synthetic value per header the logger redacts.
+	synthetic := map[string]string{
+		"Authorization":       "Bearer synthetic-authorization-value",
+		"Proxy-Authorization": "Basic synthetic-proxy-authorization-value",
+		"Cookie":              "session=synthetic-cookie-value",
+		"X-Api-Key":           "synthetic-x-api-key-value",
+		"Api-Key":             "synthetic-api-key-value",
+	}
+	const ordinary = "an ordinary header value"
+
+	for _, tt := range []struct {
+		name  string
+		level slog.Level
+	}{
+		{name: "INFO", level: slog.LevelInfo},
+		{name: "COMPLETE", level: COMPLETE},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			handler := newHTTPLogger(slog.New(newLogHandler(logs, tt.level))).LogFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("the handler could not read the request body: %v", err)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(body)
+				})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"deepseek41f","messages":[]}`))
+			for header, value := range synthetic {
+				req.Header.Set(header, value)
+			}
+			req.Header.Set("X-Ordinary", ordinary)
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+
+			written := logs.String()
+			for header, value := range synthetic {
+				if strings.Contains(written, value) {
+					t.Errorf("%s: want its value left out of the logs, got:\n%s", header, written)
+				}
+			}
+			// The headers are logged, and only the sanitized ones are withheld: an ordinary header
+			// comes through as it was sent.
+			if !strings.Contains(written, ordinary) {
+				t.Errorf("X-Ordinary: want an unsanitized header logged, got:\n%s", written)
+			}
+		})
+	}
 }
 
 // TestErrorLog guards that what net/http logs goes through the logs of the proxy, at error level,

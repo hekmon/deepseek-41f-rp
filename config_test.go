@@ -86,6 +86,13 @@ func TestConfigLoad(t *testing.T) {
 	//
 	// Each entry spells the flag both ways: left out with the variable as its default, and
 	// given on the command line, its value the compiled default or --flag=false included.
+	// flagSpelling is a command line that gives a flag a value of its own, and what the flag reads
+	// with it.
+	type flagSpelling struct {
+		name string
+		args []string
+		want string
+	}
 	envDefaults := []struct {
 		name string
 		env  map[string]string
@@ -94,22 +101,14 @@ func TestConfigLoad(t *testing.T) {
 		fromEnv string
 		// spellings are command lines that give the flag a value of its own, and what the
 		// flag reads with them
-		spellings []struct {
-			name string
-			args []string
-			want string
-		}
+		spellings []flagSpelling
 	}{
 		{
 			name:    "served model",
 			env:     map[string]string{"DEEPSEEK41F_RP_SERVED_MODEL_NAME": "from-env"},
 			read:    func(c Config) string { return c.ServedModelName },
 			fromEnv: "from-env",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--served-model", servedModel}, servedModel},
 			},
 		},
@@ -118,11 +117,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_LISTEN": "127.0.0.1"},
 			read:    func(c Config) string { return c.Listen },
 			fromEnv: "127.0.0.1",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--listen", "10.0.0.1"}, "10.0.0.1"},
 				{"its compiled default", []string{"--listen", "0.0.0.0"}, "0.0.0.0"},
 			},
@@ -132,11 +127,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
 			read:    func(c Config) string { return strconv.Itoa(c.Port) },
 			fromEnv: "9999",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--port", "9001"}, "9001"},
 				{"its compiled default", []string{"--port", "9000"}, "9000"},
 			},
@@ -146,11 +137,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_TARGET": "http://from-env.test:8000"},
 			read:    func(c Config) string { return c.Target },
 			fromEnv: "http://from-env.test:8000",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--target", "http://flag.test:8000"}, "http://flag.test:8000"},
 				{"its compiled default", []string{"--target", "http://127.0.0.1:8000"}, "http://127.0.0.1:8000"},
 			},
@@ -160,11 +147,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_LOGLEVEL": "WARN"},
 			read:    func(c Config) string { return c.LogLevel },
 			fromEnv: "WARN",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--loglevel", "DEBUG"}, "DEBUG"},
 				{"its compiled default", []string{"--loglevel", "INFO"}, "INFO"},
 			},
@@ -174,11 +157,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_VIRTUAL_MODEL_PREFIX": "from-env"},
 			read:    func(c Config) string { return c.VirtualModelPrefix },
 			fromEnv: "from-env",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"another value", []string{"--virtual-model-prefix", "from-flag"}, "from-flag"},
 				{"its compiled default", []string{"--virtual-model-prefix", "deepseek41f"}, "deepseek41f"},
 			},
@@ -188,11 +167,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_ENABLE_EXTENDED_MODELS": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.EnableExtendedModels) },
 			fromEnv: "true",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"its compiled default, spelled out", []string{"--enable-extended-models=false"}, "false"},
 			},
 		},
@@ -201,11 +176,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.EnforceSamplingParams) },
 			fromEnv: "true",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"its compiled default, spelled out", []string{"--enforce-sampling-params=false"}, "false"},
 			},
 		},
@@ -214,11 +185,7 @@ func TestConfigLoad(t *testing.T) {
 			env:     map[string]string{"DEEPSEEK41F_RP_CHAT_REASONING_EFFORT": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.ChatReasoningEffort) },
 			fromEnv: "true",
-			spellings: []struct {
-				name string
-				args []string
-				want string
-			}{
+			spellings: []flagSpelling{
 				{"its compiled default, spelled out", []string{"--chat-reasoning-effort=false"}, "false"},
 			},
 		},
@@ -314,6 +281,55 @@ func TestConfigLoad(t *testing.T) {
 					t.Errorf("want %q from the flag, got %q", tt.want, got)
 				}
 			})
+		}
+	})
+
+	// A flag token consumed as another flag's value, or appearing after --, is not a flag the
+	// command line gives: the value it spells is the other flag's, and the flag it names is left
+	// out, to its environment variable or its compiled default.
+	t.Run("arguments that are not a flag", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{
+				name: "a flag token consumed as the value of the previous flag",
+				args: []string{"--served-model", "--port"},
+				want: "9000",
+			},
+			{
+				name: "a flag token after --",
+				args: []string{"--served-model", servedModel, "--", "--port", "9100"},
+				want: "9000",
+			},
+		} {
+			for _, env := range []struct {
+				name string
+				env  map[string]string
+				want string
+			}{
+				{name: "no environment variable", env: nil, want: tt.want},
+				{
+					name: "its environment variable",
+					env:  map[string]string{"DEEPSEEK41F_RP_PORT": "9999"},
+					want: "9999",
+				},
+			} {
+				t.Run(tt.name+"/"+env.name, func(t *testing.T) {
+					cfg, err := loadConfig(tt.args, envLookup(env.env))
+					if err != nil {
+						t.Fatalf("loadConfig: %v", err)
+					}
+					if got := strconv.Itoa(cfg.Port); got != env.want {
+						t.Errorf("port: want %q, got %q", env.want, got)
+					}
+					if tt.args[1] == "--port" && cfg.ServedModelName != "--port" {
+						t.Errorf("served-model: want %q, the value of the flag it was given to, got %q",
+							"--port", cfg.ServedModelName)
+					}
+				})
+			}
 		}
 	})
 
@@ -508,6 +524,132 @@ func TestConfigLoad(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestTargetCredentialsRejected covers a configured target carrying credentials: the proxy never
+// sends them anywhere, so such a target is refused, whichever way it was configured, and the error
+// the proxy answers with repeats neither the username nor the password. A malformed target says
+// nothing of what it held either, as the error of the URL parser names the URL it could not read.
+func TestTargetCredentialsRejected(t *testing.T) {
+	const (
+		username = "target-user-must-not-be-echoed"
+		password = "target-password-must-not-be-echoed"
+	)
+	// credentialed are the targets a configuration may name, and which the proxy refuses.
+	credentialed := []struct {
+		name   string
+		target string
+	}{
+		{name: "a username and a password", target: "http://" + username + ":" + password + "@backend.test:8000"},
+		{name: "a username only", target: "http://" + username + "@backend.test:8000"},
+		{name: "a password only", target: "http://:" + password + "@backend.test:8000"},
+		{name: "a username and a password under a base path",
+			target: "https://" + username + ":" + password + "@backend.test:8000/base/path"},
+	}
+
+	// The two ways a configuration is given: the flag of the command line, and the environment
+	// variable of that flag.
+	sources := []struct {
+		name string
+		args func(target string) []string
+		env  func(target string) map[string]string
+	}{
+		{
+			name: "flag",
+			args: func(target string) []string {
+				return []string{"--served-model", testServedModel, "--target", target}
+			},
+			env: func(string) map[string]string { return nil },
+		},
+		{
+			name: "environment",
+			args: func(string) []string { return []string{"--served-model", testServedModel} },
+			env: func(target string) map[string]string {
+				return map[string]string{"DEEPSEEK41F_RP_TARGET": target}
+			},
+		},
+	}
+
+	// noCredential fails unless the error names neither the username nor the password it was
+	// given.
+	noCredential := func(t *testing.T, err error) {
+		t.Helper()
+		for _, secret := range []string{username, password} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the error repeats %q: %v", secret, err)
+			}
+		}
+	}
+
+	for _, source := range sources {
+		for _, tt := range credentialed {
+			t.Run(source.name+"/"+tt.name, func(t *testing.T) {
+				_, err := loadConfig(source.args(tt.target), envLookup(source.env(tt.target)))
+				if err == nil {
+					t.Fatalf("loadConfig(%q): want a target with credentials refused, got no error", tt.target)
+				}
+				noCredential(t, err)
+			})
+		}
+
+		// A malformed target is refused as well, and its error names none of what it held.
+		for _, tt := range []struct {
+			name   string
+			target string
+		}{
+			{name: "a host that does not close", target: "http://" + username + ":" + password + "@[::1"},
+			{name: "a port that is not a number", target: "http://" + username + ":" + password + "@backend.test:port"},
+		} {
+			t.Run(source.name+"/a malformed target/"+tt.name, func(t *testing.T) {
+				_, err := loadConfig(source.args(tt.target), envLookup(source.env(tt.target)))
+				if err == nil {
+					t.Fatalf("loadConfig(%q): want a malformed target refused, got no error", tt.target)
+				}
+				noCredential(t, err)
+			})
+		}
+	}
+
+	// A target naming no credentials is accepted, as every credential-free target is.
+	for _, target := range []string{
+		"http://127.0.0.1:8000",
+		"https://backend.test",
+		"http://backend.test:8000/base/path",
+		"http://[::1]:8000",
+	} {
+		for _, source := range sources {
+			t.Run("an accepted target/"+source.name+"/"+target, func(t *testing.T) {
+				cfg, err := loadConfig(source.args(target), envLookup(source.env(target)))
+				if err != nil {
+					t.Fatalf("loadConfig(%q): want it accepted, got %v", target, err)
+				}
+				if cfg.Target != target {
+					t.Errorf("target: want %q, got %q", target, cfg.Target)
+				}
+			})
+		}
+	}
+
+	// Validate says the same of a configuration it is given directly.
+	valid := Config{
+		Listen:             "0.0.0.0",
+		Port:               9000,
+		Target:             "http://localhost:8000",
+		LogLevel:           "INFO",
+		ServedModelName:    testServedModel,
+		VirtualModelPrefix: testPrefix,
+	}
+	for _, tt := range credentialed {
+		t.Run("Validate/"+tt.name, func(t *testing.T) {
+			cfg := valid
+			cfg.Target = tt.target
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate(%q): want it refused, got no error", tt.target)
+			}
+			noCredential(t, err)
+		})
+	}
 }
 
 func TestParseLogLevel(t *testing.T) {
