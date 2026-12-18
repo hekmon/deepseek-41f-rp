@@ -11,7 +11,7 @@ Optionally, `--enable-extended-models` also publishes the effort levels and the 
 ## Features
 
 - **The full reasoning ladder, mapped to DeepSeek's 1–100 scale** — `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, plus any whole number from 1 to 100.
-- **Reasoning off on request** — `none`, `chat`, or the `<prefix>-instruct` model.
+- **Reasoning off on request** — `none`, `chat`, or, with `--enable-extended-models`, the `<prefix>-instruct` model.
 - **Preset model names** (`--enable-extended-models`) for clients that cannot send a reasoning effort at all.
 - **One backend, all the OpenAI-compatible routes** — Chat Completions, Responses, Completions, Tokenize and Models, with streaming relayed as it arrives.
 - **The model name you asked for** in every response and every streamed chunk.
@@ -164,7 +164,7 @@ If your systemd is older than a directive the unit file uses, drop the line it d
 | `POST /v1/responses` | Your chosen reasoning effort and the recommended sampling values applied, the `model` rewritten to the virtual model name in a normal response and in every streamed event (`response.model`), streaming supported |
 | `POST /v1/completions` | The virtual model name swapped only — text completions have no reasoning channel |
 | `POST /tokenize` | The virtual model name swapped, and the same effort and reasoning treatment as a chat request when the body carries a `messages` array |
-| `GET /v1/models` | The backend's model list plus one entry per virtual model |
+| `GET /v1/models` | One entry per virtual model, each cloned from the served model's metadata in the backend's list |
 | `GET /health` | `{"status":"healthy"}` |
 | any other path | Forwarded to the backend unchanged |
 
@@ -254,7 +254,7 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 ## `/v1/models`
 
-The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502. A backend 2xx body that is not a JSON object is answered with HTTP 500, and a body with no reference list to clone the served entry from — no `models` or `data` array, or an empty one — is relayed unchanged.
+The virtual models and nothing else: the backend's own list is what the entries are cloned from, and its `data` array — and its `models` array, when the backend sends one — is replaced by one entry per virtual model, so the backend model the proxy forwards to is not listed here. Every other top-level member the backend sent is kept as it was. Each entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises reasoning off as `none` and then the whole ladder, with `medium` as the default, and when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502. A backend 2xx body that is not a JSON object is answered with HTTP 500, and a body with no reference list to clone the served entry from — no `models` or `data` array, or an empty one — is relayed unchanged.
 
 ## Token Counting
 
@@ -320,11 +320,11 @@ thinking = message.reasoning_content or message.reasoning
 |-------|-------------|
 | `COMPLETE` | Most verbose - includes the original request, the rewritten request and the response bodies, up to 64 KiB each |
 | `DEBUG` | Debug information including parameter application details |
-| `INFO` | General operational information, and the request log: each request's method, host, URI, client address and headers as it arrives, then its response status and time once handled |
+| `INFO` | General operational information, and the request log: each request's method, host, URI, client address and headers as it arrives, then its response status and time once handled. Every request is logged there except `GET /health`, which the proxy answers itself and never logs |
 | `WARN` | Warning messages, and the requests the proxy refuses because the client sent them wrong (an unknown model, an effort it cannot read, a body it cannot parse) |
 | `ERROR` | Error messages only |
 
-⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). Every request is logged at `INFO` with its headers, and the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key` and `Api-Key` are replaced with `<redacted>` before they are written. Those five are the only ones redacted: every other header value is logged as it came, so a client that carries a secret in a header of its own (`X-My-Token`, say) writes it into the log in plaintext. The `COMPLETE` log level goes further and dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled, saying that request header values outside the sanitized list and those bodies are logged. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
+⚠️ **Privacy Warning**: LLM requests often contain sensitive or personal data (conversation history, personal information, confidential content). Every request except `GET /health` is logged at `INFO` with its headers, and the values of `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key` and `Api-Key` are replaced with `<redacted>` before they are written. Those five are the only ones redacted: every other header value is logged as it came, so a client that carries a secret in a header of its own (`X-My-Token`, say) writes it into the log in plaintext. The `COMPLETE` log level goes further and dumps the original request, the rewritten request and the response bodies in plaintext, up to 64 KiB each — the original and the rewritten body being the same one when the proxy left the request alone. A body over that cap is not logged: the log says it was skipped, with the size where one is known. The proxy warns at startup whenever `COMPLETE` is the level in force, however the level is spelled, saying that request header values outside the sanitized list and those bodies are logged. Only enable it in secure, non-production environments or ensure logs are properly secured and retained temporarily.
 
 ## Graceful Shutdown
 
