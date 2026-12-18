@@ -163,6 +163,16 @@ func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger)
 	return data, 0
 }
 
+// transportErrorStatus returns the status the proxy answers a client with when a request
+// could not be sent upstream: 502 when the connection was refused, 500 for any other
+// transport error.
+func transportErrorStatus(err error) int {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return http.StatusBadGateway
+	}
+	return http.StatusInternalServerError
+}
+
 // sendUpstream sends the materialised request body to the backend for the four fixed POST
 // routes, each of which the router matched against its one literal pattern. On a transport
 // error it answers the client itself and returns nil: 502 when the connection was refused,
@@ -183,11 +193,7 @@ func sendUpstream(w http.ResponseWriter, r *http.Request, httpCli *http.Client, 
 	outResp, err := httpCli.Do(outreq)
 	if err != nil {
 		logger.Error("failed to send upstream request", slog.Any("error", err))
-		if errors.Is(err, syscall.ECONNREFUSED) {
-			httpError(ctx, w, http.StatusBadGateway)
-		} else {
-			httpError(ctx, w, http.StatusInternalServerError)
-		}
+		httpError(ctx, w, transportErrorStatus(err))
 		return nil
 	}
 	return outResp

@@ -31,11 +31,11 @@ var (
 	statusInterval = 10 * time.Second
 )
 
-// newServeMux builds the routing table of the proxy.
+// newServeMux builds the routing table of the proxy, serving the given ordered virtual
+// model names.
 func newServeMux(httpCli *http.Client, target *url.URL, cfg Config, profiles map[string]ModelProfile,
-	httplogger *httplog.Logger) *http.ServeMux {
+	virtualModels []string, httplogger *httplog.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
-	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 	// Explicit handlers for POST paths that need transformation
 	mux.HandleFunc("POST /tokenize", httplogger.LogFunc(
 		tokenize(httpCli, target, cfg, profiles),
@@ -99,9 +99,10 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	// before anything inherits the environment it names the socket in
 	notifier := takeNotifySocket()
 
-	// Build the virtual model registry
-	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	// Build the virtual model registry: the ordered virtual model names are derived once
+	// and everything that names them reads this slice.
 	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	profiles := buildModelProfiles(cfg.VirtualModelPrefix, virtualModels)
 
 	// Init
 	logLevel := parseLogLevel(cfg.LogLevel)
@@ -131,7 +132,7 @@ func runProxy(ctx context.Context, logs io.Writer, cfg Config) error {
 	// Client disconnect cancels the request context, which propagates to the upstream.
 	server := &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", cfg.Listen, cfg.Port),
-		Handler: newServeMux(httpClient, backendURL, cfg, profiles, httplogger),
+		Handler: newServeMux(httpClient, backendURL, cfg, profiles, virtualModels, httplogger),
 		// net/http would otherwise print its errors through the log package, outside the logs
 		ErrorLog: log.New(&errorLog{logger: logger}, "", 0),
 	}

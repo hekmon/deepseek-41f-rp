@@ -87,9 +87,9 @@ func virtualModelNames(prefix string, gate bool) []string {
 	return names
 }
 
-// buildModelProfiles builds the virtual model registry described by virtualModelNames.
-func buildModelProfiles(prefix string, gate bool) map[string]ModelProfile {
-	names := virtualModelNames(prefix, gate)
+// buildModelProfiles builds the virtual model registry of the given virtual model names,
+// the ordered slice virtualModelNames returns.
+func buildModelProfiles(prefix string, names []string) map[string]ModelProfile {
 	profiles := make(map[string]ModelProfile, len(names))
 	for _, name := range names {
 		profiles[name] = buildModelProfile(prefix, name)
@@ -289,6 +289,22 @@ func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profil
 	}
 }
 
+// setModelMember sets a parsed JSON object's string model member to the virtual model
+// name, logging the replacement under the given debug event. It reports whether the object
+// carried a string model member: a missing or non-string one leaves the object untouched.
+func setModelMember(data map[string]any, virtualModel string, logger *slog.Logger, event string) bool {
+	modelName, isString := data["model"].(string)
+	if !isString {
+		return false
+	}
+	logger.Debug(event,
+		slog.String("original", modelName),
+		slog.String("replacement", virtualModel),
+	)
+	data["model"] = virtualModel
+	return true
+}
+
 // fixModelNameInResponse sets a JSON object response's string model member to the virtual
 // model name. Every other member is left as it is, and a body that is not a JSON object
 // (or has no string model member) is returned unchanged.
@@ -297,15 +313,9 @@ func fixModelNameInResponse(responseBody []byte, virtualModel string, logger *sl
 	if err != nil {
 		return responseBody
 	}
-	modelName, isString := data["model"].(string)
-	if !isString {
+	if !setModelMember(data, virtualModel, logger, "fixing model name in response") {
 		return responseBody
 	}
-	logger.Debug("fixing model name in response",
-		slog.String("original", modelName),
-		slog.String("replacement", virtualModel),
-	)
-	data["model"] = virtualModel
 	fixedBody, err := json.Marshal(data)
 	if err != nil {
 		logger.Error("failed to marshal fixed response body", slog.Any("error", err))
@@ -322,15 +332,7 @@ func rewriteChatResponse(responseBody []byte, virtualModel string, logger *slog.
 	if err != nil {
 		return responseBody
 	}
-	modified := false
-	if modelName, isString := data["model"].(string); isString {
-		logger.Debug("fixing model name in response",
-			slog.String("original", modelName),
-			slog.String("replacement", virtualModel),
-		)
-		data["model"] = virtualModel
-		modified = true
-	}
+	modified := setModelMember(data, virtualModel, logger, "fixing model name in response")
 	if choices, isArray := data["choices"].([]any); isArray {
 		for _, rawChoice := range choices {
 			choice, isObject := rawChoice.(map[string]any)
@@ -364,15 +366,9 @@ func rewriteModelPayload(payload []byte, virtualModel string, logger *slog.Logge
 	if err != nil {
 		return nil, false
 	}
-	modelName, isString := data["model"].(string)
-	if !isString {
+	if !setModelMember(data, virtualModel, logger, "fixing model name in streaming event") {
 		return nil, false
 	}
-	logger.Debug("fixing model name in streaming event",
-		slog.String("original", modelName),
-		slog.String("replacement", virtualModel),
-	)
-	data["model"] = virtualModel
 	rewritten, err := json.Marshal(data)
 	if err != nil {
 		logger.Error("failed to marshal streaming event", slog.Any("error", err))
@@ -388,15 +384,9 @@ func rewriteChatPayload(payload []byte, virtualModel string, logger *slog.Logger
 	if err != nil {
 		return nil, false
 	}
-	modelName, isString := data["model"].(string)
-	if !isString {
+	if !setModelMember(data, virtualModel, logger, "fixing model name in streaming event") {
 		return nil, false
 	}
-	logger.Debug("fixing model name in streaming event",
-		slog.String("original", modelName),
-		slog.String("replacement", virtualModel),
-	)
-	data["model"] = virtualModel
 	if choices, isArray := data["choices"].([]any); isArray {
 		for _, rawChoice := range choices {
 			choice, isObject := rawChoice.(map[string]any)

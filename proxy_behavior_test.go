@@ -92,11 +92,13 @@ func newClientProxy(t *testing.T, cfg Config, client *http.Client, rawTarget str
 	if err != nil {
 		t.Fatalf("parse the fake backend URL: %v", err)
 	}
+	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 	return &testProxy{
-		cfg:      cfg,
-		profiles: buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels),
-		httpCli:  client,
-		target:   target,
+		cfg:           cfg,
+		profiles:      buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
+		virtualModels: virtualModels,
+		httpCli:       client,
+		target:        target,
 	}
 }
 
@@ -143,30 +145,40 @@ func TestBackendErrorPassthrough(t *testing.T) {
 	const errorBody = `{"error":{"message":"backend says no","type":"invalid_request_error","code":null}}`
 	headers := map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}
 
-	routes := []struct {
+	// The four JSON POST routes come from the shared table with the status each of them
+	// answers here; /v1/models, which that table does not cover, is the fifth case.
+	type routeCase struct {
 		name    string
 		method  string
 		path    string
 		handler func(*testProxy) http.Handler
 		body    string
 		status  int
-	}{
-		{name: "chat completions", method: http.MethodPost, path: "/v1/chat/completions",
-			handler: func(p *testProxy) http.Handler { return p.chat() },
-			body:    `{"model":"` + testPrefix + `","messages":[]}`, status: http.StatusBadRequest},
-		{name: "responses", method: http.MethodPost, path: "/v1/responses",
-			handler: func(p *testProxy) http.Handler { return p.responses() },
-			body:    `{"model":"` + testPrefix + `","input":"hello"}`, status: http.StatusUnprocessableEntity},
-		{name: "completions", method: http.MethodPost, path: "/v1/completions",
-			handler: func(p *testProxy) http.Handler { return p.completions() },
-			body:    `{"model":"` + testPrefix + `","prompt":"hello"}`, status: http.StatusTooManyRequests},
-		{name: "tokenize", method: http.MethodPost, path: "/tokenize",
-			handler: func(p *testProxy) http.Handler { return p.tokenize() },
-			body:    `{"model":"` + testPrefix + `","messages":[]}`, status: http.StatusInternalServerError},
-		{name: "models", method: http.MethodGet, path: "/v1/models",
-			handler: func(p *testProxy) http.Handler { return p.models() },
-			body:    "", status: http.StatusServiceUnavailable},
 	}
+	statuses := map[string]int{
+		"chat completions": http.StatusBadRequest,
+		"responses":        http.StatusUnprocessableEntity,
+		"completions":      http.StatusTooManyRequests,
+		"tokenize":         http.StatusInternalServerError,
+	}
+	routes := make([]routeCase, 0, len(statuses)+1)
+	for _, route := range jsonRoutes() {
+		routes = append(routes, routeCase{
+			name:    route.name,
+			method:  http.MethodPost,
+			path:    route.path,
+			handler: route.handler,
+			body:    route.body,
+			status:  statuses[route.name],
+		})
+	}
+	routes = append(routes, routeCase{
+		name:    "models",
+		method:  http.MethodGet,
+		path:    "/v1/models",
+		handler: func(p *testProxy) http.Handler { return p.models() },
+		status:  http.StatusServiceUnavailable,
+	})
 
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {

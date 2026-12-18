@@ -174,18 +174,7 @@ func TestMalformedBodyRejected(t *testing.T) {
 		{name: "trailing data", body: `{"model":"deepseek41f"} trailing`},
 	}
 
-	routes := []struct {
-		name    string
-		path    string
-		handler func(*testProxy) http.Handler
-	}{
-		{name: "chat completions", path: "/v1/chat/completions", handler: func(p *testProxy) http.Handler { return p.chat() }},
-		{name: "responses", path: "/v1/responses", handler: func(p *testProxy) http.Handler { return p.responses() }},
-		{name: "completions", path: "/v1/completions", handler: func(p *testProxy) http.Handler { return p.completions() }},
-		{name: "tokenize", path: "/tokenize", handler: func(p *testProxy) http.Handler { return p.tokenize() }},
-	}
-
-	for _, route := range routes {
+	for _, route := range jsonRoutes() {
 		for _, tt := range bodies {
 			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
 				proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
@@ -331,29 +320,24 @@ func TestModelSwapToServed(t *testing.T) {
 // TestChatTemplateKwargsNotObject covers the rejected chat_template_kwargs: anything that
 // is neither a JSON object nor JSON null is refused, and null is accepted.
 func TestChatTemplateKwargsNotObject(t *testing.T) {
-	routes := []struct {
-		name    string
-		path    string
-		handler func(*testProxy) http.Handler
-		body    func(model string) map[string]any
+	// The request body this test sends each covered route of the shared table, and the
+	// subtest name it reports it under: the tokenize route runs on its messages form.
+	// /v1/completions carries no chat template, so it is not covered.
+	covered := map[string]struct {
+		name string
+		body func(model string) map[string]any
 	}{
-		{
-			name:    "chat completions",
-			path:    "/v1/chat/completions",
-			handler: func(p *testProxy) http.Handler { return p.chat() },
-			body:    func(model string) map[string]any { return map[string]any{"model": model, "messages": []any{}} },
+		"chat completions": {
+			name: "chat completions",
+			body: func(model string) map[string]any { return map[string]any{"model": model, "messages": []any{}} },
 		},
-		{
-			name:    "responses",
-			path:    "/v1/responses",
-			handler: func(p *testProxy) http.Handler { return p.responses() },
-			body:    func(model string) map[string]any { return map[string]any{"model": model, "input": "hello"} },
+		"responses": {
+			name: "responses",
+			body: func(model string) map[string]any { return map[string]any{"model": model, "input": "hello"} },
 		},
-		{
-			name:    "tokenize messages form",
-			path:    "/tokenize",
-			handler: func(p *testProxy) http.Handler { return p.tokenize() },
-			body:    func(model string) map[string]any { return map[string]any{"model": model, "messages": []any{}} },
+		"tokenize": {
+			name: "tokenize messages form",
+			body: func(model string) map[string]any { return map[string]any{"model": model, "messages": []any{}} },
 		},
 	}
 	notObjects := []struct {
@@ -366,12 +350,16 @@ func TestChatTemplateKwargsNotObject(t *testing.T) {
 		{name: "JSON boolean", value: true},
 	}
 
-	for _, route := range routes {
+	for _, route := range jsonRoutes() {
+		routeCase, isCovered := covered[route.name]
+		if !isCovered {
+			continue
+		}
 		for _, model := range virtualModelNames(testPrefix, true) {
 			for _, tt := range notObjects {
-				t.Run(route.name+"/"+model+"/"+tt.name, func(t *testing.T) {
+				t.Run(routeCase.name+"/"+model+"/"+tt.name, func(t *testing.T) {
 					proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
-					request := route.body(model)
+					request := routeCase.body(model)
 					request["chat_template_kwargs"] = tt.value
 					rec := proxy.post(t, route.handler(proxy), route.path, request)
 					if rec.Code != http.StatusBadRequest {
@@ -380,9 +368,9 @@ func TestChatTemplateKwargsNotObject(t *testing.T) {
 					proxy.assertNoBackendRequest(t)
 				})
 			}
-			t.Run(route.name+"/"+model+"/JSON null is accepted", func(t *testing.T) {
+			t.Run(routeCase.name+"/"+model+"/JSON null is accepted", func(t *testing.T) {
 				proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
-				request := route.body(model)
+				request := routeCase.body(model)
 				request["chat_template_kwargs"] = nil
 				rec := proxy.post(t, route.handler(proxy), route.path, request)
 				if rec.Code != http.StatusOK {
@@ -397,6 +385,18 @@ func TestChatTemplateKwargsNotObject(t *testing.T) {
 // the client omitted them and always set when the enforcement is on, and no other sampling
 // member is added.
 func TestSamplingPolicy(t *testing.T) {
+	// The request body this test sends each covered route of the shared table, carrying
+	// the client's own temperature and top_p. The tokenize route fills no sampling
+	// default and /v1/completions takes none, so neither is covered.
+	clientBodies := map[string]func(model string) map[string]any{
+		"chat completions": func(model string) map[string]any {
+			return map[string]any{"model": model, "messages": []any{}}
+		},
+		"responses": func(model string) map[string]any {
+			return map[string]any{"model": model, "input": "hello"}
+		},
+	}
+
 	for _, enforce := range []bool{false, true} {
 		for _, model := range virtualModelNames(testPrefix, true) {
 			t.Run("chat completions/"+model+"/enforce="+strconv.FormatBool(enforce), func(t *testing.T) {
@@ -439,34 +439,16 @@ func TestSamplingPolicy(t *testing.T) {
 					t.Errorf("backend request: want %v, got %v", want, got)
 				}
 			})
-			for _, route := range []struct {
-				name    string
-				path    string
-				handler func(*testProxy) http.Handler
-				body    func(model string) map[string]any
-			}{
-				{
-					name:    "chat completions",
-					path:    "/v1/chat/completions",
-					handler: func(p *testProxy) http.Handler { return p.chat() },
-					body: func(model string) map[string]any {
-						return map[string]any{"model": model, "messages": []any{}}
-					},
-				},
-				{
-					name:    "responses",
-					path:    "/v1/responses",
-					handler: func(p *testProxy) http.Handler { return p.responses() },
-					body: func(model string) map[string]any {
-						return map[string]any{"model": model, "input": "hello"}
-					},
-				},
-			} {
+			for _, route := range jsonRoutes() {
+				routeBody, isCovered := clientBodies[route.name]
+				if !isCovered {
+					continue
+				}
 				t.Run(route.name+"/"+model+"/client values/enforce="+strconv.FormatBool(enforce), func(t *testing.T) {
 					cfg := testConfig()
 					cfg.EnforceSamplingParams = enforce
 					proxy := newJSONProxy(t, cfg, http.StatusOK, `{"id":"1"}`)
-					request := route.body(model)
+					request := routeBody(model)
 					request["temperature"] = 0.3
 					request["top_p"] = 0.1
 					wantTemperature := 0.3

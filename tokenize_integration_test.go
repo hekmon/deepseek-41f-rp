@@ -207,7 +207,8 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := integrationConfig(servedModel)
-			profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+			profiles := buildModelProfiles(cfg.VirtualModelPrefix,
+				virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels))
 
 			request := map[string]any{
 				"model":    cfg.VirtualModelPrefix,
@@ -233,7 +234,8 @@ func TestIntegrationTokenizeMatchesChat(t *testing.T) {
 func TestIntegrationTokenizePromptModeIsForwardedAsIs(t *testing.T) {
 	target, servedModel, client := integrationTarget(t)
 	cfg := integrationConfig(servedModel)
-	profiles := buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
+	profiles := buildModelProfiles(cfg.VirtualModelPrefix,
+		virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels))
 
 	request := map[string]any{
 		"model":  cfg.VirtualModelPrefix,

@@ -162,9 +162,11 @@ func testConfig() Config {
 type testProxy struct {
 	cfg      Config
 	profiles map[string]ModelProfile
-	httpCli  *http.Client
-	target   *url.URL
-	backend  *testBackend
+	// virtualModels is the ordered virtual model list the proxy derives once at startup.
+	virtualModels []string
+	httpCli       *http.Client
+	target        *url.URL
+	backend       *testBackend
 }
 
 func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
@@ -173,12 +175,14 @@ func newTestProxy(t *testing.T, cfg Config, backend *testBackend) *testProxy {
 	if err != nil {
 		t.Fatalf("parse the fake backend URL: %v", err)
 	}
+	virtualModels := virtualModelNames(cfg.VirtualModelPrefix, cfg.EnableExtendedModels)
 	return &testProxy{
-		cfg:      cfg,
-		profiles: buildModelProfiles(cfg.VirtualModelPrefix, cfg.EnableExtendedModels),
-		httpCli:  backend.server.Client(),
-		target:   target,
-		backend:  backend,
+		cfg:           cfg,
+		profiles:      buildModelProfiles(cfg.VirtualModelPrefix, virtualModels),
+		virtualModels: virtualModels,
+		httpCli:       backend.server.Client(),
+		target:        target,
+		backend:       backend,
 	}
 }
 
@@ -205,14 +209,13 @@ func (p *testProxy) tokenize() http.HandlerFunc {
 }
 
 func (p *testProxy) models() http.HandlerFunc {
-	names := virtualModelNames(p.cfg.VirtualModelPrefix, p.cfg.EnableExtendedModels)
-	return models(p.httpCli, p.target, p.cfg, p.profiles, names)
+	return models(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels)
 }
 
 // mux returns the proxy routing table exactly as the server installs it.
 func (p *testProxy) mux() *http.ServeMux {
 	httplogger := httplog.New(testLogger(), &httplog.Config{})
-	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, httplogger)
+	return newServeMux(p.httpCli, p.target, p.cfg, p.profiles, p.virtualModels, httplogger)
 }
 
 // send runs one request through a handler and returns the recorder.

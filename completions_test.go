@@ -79,10 +79,11 @@ func TestModelProfiles(t *testing.T) {
 
 	for _, prefix := range []string{"deepseek41f", "another-prefix"} {
 		t.Run(prefix+"/gate off", func(t *testing.T) {
-			assertModelSet(t, "gate off", buildModelProfiles(prefix, false), []string{prefix})
+			assertModelSet(t, "gate off",
+				buildModelProfiles(prefix, virtualModelNames(prefix, false)), []string{prefix})
 		})
 		t.Run(prefix+"/gate on", func(t *testing.T) {
-			assertModelSet(t, "gate on", buildModelProfiles(prefix, true), []string{
+			assertModelSet(t, "gate on", buildModelProfiles(prefix, virtualModelNames(prefix, true)), []string{
 				prefix,
 				prefix + "-instruct",
 				prefix + "-thinking-minimal",
