@@ -1,8 +1,7 @@
 [Unit]
 Description=DeepSeek v4.1 Flash enhanced reasoning levels reverse proxy
 Documentation=https://github.com/hekmon/deepseek-41f-rp
-After=network-online.target
-Wants=network-online.target
+After=network.target
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
