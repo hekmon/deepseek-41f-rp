@@ -194,8 +194,13 @@ func TestCompleteBodyDump(t *testing.T) {
 		if status != http.StatusOK || read != len(smallRequest) {
 			t.Errorf("expected the request served, got status %d and %d bytes read", status, read)
 		}
-		if strings.TrimSpace(logs) == "" {
-			t.Error("expected the request logged, got no line at all")
+		// The request logger writes the request it saw and how it answered it. The fields, not
+		// the wording of the lines, are what this asserts: the request the test sent was
+		// logged with its method, path and status.
+		for _, want := range []string{"method=POST", "URI=/v1/chat/completions", "response_code=200"} {
+			if !strings.Contains(logs, want) {
+				t.Errorf("expected the request logged with %q, got:\n%s", want, logs)
+			}
 		}
 		for _, unwanted := range []string{requestMarker, responseMarker} {
 			if strings.Contains(logs, unwanted) {

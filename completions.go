@@ -48,17 +48,18 @@ func readVirtualModelRequest(w http.ResponseWriter, r *http.Request, profiles ma
 	return data, profile, true
 }
 
-// applyChatEffortOrAnswer validates the chat_template_kwargs member and applies the chat
-// effort transform, answering the client with HTTP 400 and reporting false when either step
-// refuses the request.
-func applyChatEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[string]any,
-	profile ModelProfile, offWireValue string, logger *slog.Logger) bool {
+// applyEffortOrAnswer validates the chat_template_kwargs member and applies the effort
+// transform applyEffort, answering the client with HTTP 400 and reporting false when either
+// step refuses the request.
+func applyEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[string]any,
+	profile ModelProfile, offWireValue string, logger *slog.Logger,
+	applyEffort func(map[string]any, ModelProfile, string) error) bool {
 	if err := validateChatTemplateKwargs(data); err != nil {
 		logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
 		httpError(r.Context(), w, http.StatusBadRequest, logger)
 		return false
 	}
-	if err := applyChatEffort(data, profile, offWireValue); err != nil {
+	if err := applyEffort(data, profile, offWireValue); err != nil {
 		logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
 		httpError(r.Context(), w, http.StatusBadRequest, logger)
 		return false
@@ -66,22 +67,18 @@ func applyChatEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[st
 	return true
 }
 
-// applyResponsesEffortOrAnswer validates the chat_template_kwargs member and applies the
-// responses effort transform, answering the client with HTTP 400 and reporting false when
-// either step refuses the request.
+// applyChatEffortOrAnswer applies the chat effort transform to the request body, refusing
+// what applyEffortOrAnswer refuses.
+func applyChatEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[string]any,
+	profile ModelProfile, offWireValue string, logger *slog.Logger) bool {
+	return applyEffortOrAnswer(w, r, data, profile, offWireValue, logger, applyChatEffort)
+}
+
+// applyResponsesEffortOrAnswer applies the responses effort transform to the request body,
+// refusing what applyEffortOrAnswer refuses.
 func applyResponsesEffortOrAnswer(w http.ResponseWriter, r *http.Request, data map[string]any,
 	profile ModelProfile, offWireValue string, logger *slog.Logger) bool {
-	if err := validateChatTemplateKwargs(data); err != nil {
-		logger.Error("invalid chat_template_kwargs", slog.String("error", err.Error()))
-		httpError(r.Context(), w, http.StatusBadRequest, logger)
-		return false
-	}
-	if err := applyResponsesEffort(data, profile, offWireValue); err != nil {
-		logger.Error("invalid reasoning effort", slog.String("error", err.Error()))
-		httpError(r.Context(), w, http.StatusBadRequest, logger)
-		return false
-	}
-	return true
+	return applyEffortOrAnswer(w, r, data, profile, offWireValue, logger, applyResponsesEffort)
 }
 
 // chatCompletionsHandler handles POST /v1/chat/completions: it swaps the virtual model
