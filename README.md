@@ -320,7 +320,7 @@ thinking = message.reasoning_content or message.reasoning
 |-------|-------------|
 | `COMPLETE` | Most verbose - includes the original request, the rewritten request and the response bodies, up to 64 KiB each |
 | `DEBUG` | Debug information including parameter application details |
-| `INFO` | General operational information, and the request log: each request's method, host, URI, client address and headers as it arrives, then its response status and time once handled. `GET` and `HEAD` requests to `/health` are answered by the proxy itself and never logged; every other request, including a `/health` request with any other method, is logged at `INFO` and forwarded like any other path |
+| `INFO` | General operational information, and the request log: each request's method, host, URI, client address and headers as it arrives, then its response status and time once handled. `GET` and `HEAD` requests to `/health` are answered by the proxy itself and never logged; every other request is logged at `INFO`, and a `/health` request with any other method is handled and forwarded like any other path |
 | `WARN` | Warning messages, and the requests the proxy refuses because the client sent them wrong (an unknown model, an effort it cannot read, a body it cannot parse) |
 | `ERROR` | Error messages only |
 
