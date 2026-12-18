@@ -198,15 +198,15 @@ func TestConfigLoad(t *testing.T) {
 		},
 		{
 			name:    "enforce sampling params",
-			env:     map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "false"},
+			env:     map[string]string{"DEEPSEEK41F_RP_ENFORCE_SAMPLING_PARAMS": "true"},
 			read:    func(c Config) string { return strconv.FormatBool(c.EnforceSamplingParams) },
-			fromEnv: "false",
+			fromEnv: "true",
 			spellings: []struct {
 				name string
 				args []string
 				want string
 			}{
-				{"the opposite value", []string{"--enforce-sampling-params=true"}, "true"},
+				{"its compiled default, spelled out", []string{"--enforce-sampling-params=false"}, "false"},
 			},
 		},
 		{
