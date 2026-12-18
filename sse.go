@@ -20,16 +20,17 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 		if n > 0 {
 			buf = append(buf, temp[:n]...)
 		}
-		if err != nil && err != io.EOF {
-			return err
-		}
 
 		// Guard against unbounded buffer growth from malformed streams
 		if len(buf) > maxSSEEventSize {
 			return fmt.Errorf("SSE buffer exceeded maximum size (%d bytes)", maxSSEEventSize)
 		}
 
-		// Process complete SSE events (separated by a blank line, LF or CRLF)
+		// Process complete SSE events (separated by a blank line, LF or CRLF). The events the
+		// bytes of a failed read complete are relayed before that failure ends the stream: what
+		// a read returned reaches the client, as the bytes of a relayed body reach it before a
+		// read failure ends the relay, and only the fragment such a read left unterminated goes
+		// no further.
 		for {
 			end := sseEventEnd(buf)
 			if end == 0 {
@@ -59,6 +60,9 @@ func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite fu
 				flushResponse(w)
 			}
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
 }

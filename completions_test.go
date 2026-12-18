@@ -676,6 +676,86 @@ func TestStreamingChatRewrite(t *testing.T) {
 			})
 		}
 	})
+
+	// Every choice delta of a rewritten chunk obeys the response reasoning mirror: both members
+	// carry the same non-empty string, or neither member is present.
+	t.Run("the delta mirror", func(t *testing.T) {
+		for _, tt := range []struct {
+			name  string
+			delta map[string]any
+			want  map[string]any
+		}{
+			{
+				name:  "reasoning_content is mirrored into reasoning",
+				delta: map[string]any{"content": "answer", "reasoning_content": "because"},
+				want:  map[string]any{"content": "answer", "reasoning_content": "because", "reasoning": "because"},
+			},
+			{
+				name:  "reasoning is mirrored into reasoning_content",
+				delta: map[string]any{"content": "answer", "reasoning": "because"},
+				want:  map[string]any{"content": "answer", "reasoning_content": "because", "reasoning": "because"},
+			},
+			{
+				name:  "reasoning_content wins when both are non empty",
+				delta: map[string]any{"reasoning_content": "kept", "reasoning": "replaced"},
+				want:  map[string]any{"reasoning_content": "kept", "reasoning": "kept"},
+			},
+			{
+				name:  "empty reasoning_content falls back to reasoning",
+				delta: map[string]any{"reasoning_content": "", "reasoning": "because"},
+				want:  map[string]any{"reasoning_content": "because", "reasoning": "because"},
+			},
+			{
+				name:  "empty members are removed",
+				delta: map[string]any{"content": "answer", "reasoning_content": "", "reasoning": ""},
+				want:  map[string]any{"content": "answer"},
+			},
+			{
+				name:  "non string members are removed",
+				delta: map[string]any{"content": "answer", "reasoning_content": false, "reasoning": float64(1)},
+				want:  map[string]any{"content": "answer"},
+			},
+			{
+				name:  "a delta without reasoning members is left alone",
+				delta: map[string]any{"content": "answer"},
+				want:  map[string]any{"content": "answer"},
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				chunk := marshalJSONNoTest(map[string]any{
+					"id":      "chunk-1",
+					"model":   testServedModel,
+					"choices": []any{map[string]any{"index": 0, "delta": tt.delta}},
+				})
+				backend := newTestBackend(t, sseResponder("data: "+chunk+"\n\n"))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+					map[string]any{"model": virtualModel, "messages": []any{}, "stream": true})
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				relayed := sseEvents(rec.Body.String())
+				if len(relayed) != 1 {
+					t.Fatalf("relayed %d events, want 1: %q", len(relayed), rec.Body.String())
+				}
+				payload := decodeObject(t, strings.TrimPrefix(relayed[0], "data: "))
+				if payload["model"] != virtualModel {
+					t.Errorf("model: want %q, got %v", virtualModel, payload["model"])
+				}
+				choices, isArray := payload["choices"].([]any)
+				if !isArray || len(choices) != 1 {
+					t.Fatalf("choices: want a one element array, got %v", payload["choices"])
+				}
+				choice, isObject := choices[0].(map[string]any)
+				if !isObject {
+					t.Fatalf("choice: want an object, got %v", choices[0])
+				}
+				if !reflect.DeepEqual(choice["delta"], tt.want) {
+					t.Errorf("delta: want %v, got %v", tt.want, choice["delta"])
+				}
+			})
+		}
+	})
 }
 
 // TestLegacyCompletions covers /v1/completions: only the model swap is applied to the

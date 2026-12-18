@@ -297,6 +297,14 @@ func TestRewrittenRequestBodyLog(t *testing.T) {
 	}
 }
 
+// TestLoggedBodyLimitConstant pins the largest body the COMPLETE log level dumps: the 64 KiB the
+// startup warning and the README name.
+func TestLoggedBodyLimitConstant(t *testing.T) {
+	if maxLoggedBodyBytes != 64*1024 {
+		t.Errorf("the logged body limit: want 64 KiB (%d bytes), got %d bytes", 64*1024, maxLoggedBodyBytes)
+	}
+}
+
 // TestCompleteLogLevelWarning guards the warning the proxy logs at startup when the COMPLETE log
 // level is enabled: every spelling the level parses from warns, and no other level does.
 func TestCompleteLogLevelWarning(t *testing.T) {
@@ -331,9 +339,12 @@ func TestCompleteLogLevelWarning(t *testing.T) {
 			if !tt.warns {
 				return
 			}
+			// The size the warning names is the one the proxy logs bodies up to: a warning
+			// that drifted from the limit would be read as a promise the proxy does not keep.
+			limit := strconv.Itoa(maxLoggedBodyBytes/1024) + " KiB"
 			for _, want := range []string{
 				"request header values outside the sanitized list",
-				"original request, rewritten request and response bodies up to 64 KiB",
+				"original request, rewritten request and response bodies up to " + limit,
 				"log_level=" + tt.level,
 				"max_logged_body_bytes=" + strconv.Itoa(maxLoggedBodyBytes),
 			} {

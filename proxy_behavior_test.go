@@ -77,6 +77,38 @@ func (b *midStreamErrorBody) Read(p []byte) (int, error) {
 
 func (b *midStreamErrorBody) Close() error { return nil }
 
+// eventWithErrorTransport answers every request with a 200 event stream whose body delivers its
+// bytes and a read failure together, as a backend connection that breaks while sending its last
+// bytes does.
+type eventWithErrorTransport struct {
+	payload string
+}
+
+func (t eventWithErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       &eventWithErrorBody{remaining: []byte(t.payload)},
+		Request:    req,
+	}, nil
+}
+
+// eventWithErrorBody returns its bytes with a read failure in the same read.
+type eventWithErrorBody struct {
+	remaining []byte
+}
+
+func (b *eventWithErrorBody) Read(p []byte) (int, error) {
+	if len(b.remaining) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.remaining)
+	b.remaining = b.remaining[n:]
+	return n, errors.New("stream read failed")
+}
+
+func (b *eventWithErrorBody) Close() error { return nil }
+
 // statusRecorder records every status a handler writes, so a test can tell a late second
 // WriteHeader from the status the response started with.
 type statusRecorder struct {
@@ -794,6 +826,32 @@ func TestStreamingBodyReadFailure(t *testing.T) {
 				t.Errorf("body: want the events relayed up to the failure %q, got %q", relayedChunk, got)
 			}
 		})
+	}
+}
+
+// TestStreamingEventInFailedRead covers a read that delivers a complete SSE event and a failure
+// together: the events those bytes complete reach the client, rewritten as they are on any other
+// read, and the fragment the failing read left unterminated is dropped with the stream.
+func TestStreamingEventInFailedRead(t *testing.T) {
+	backendEvent := streamChunk(testServedModel, testServedModel)
+	// A second event the failing read left unterminated: it is no complete event, so it goes
+	// nowhere, as the trailing fragment of any stream that ends on a read failure does.
+	const unterminated = `data: {"id":"chunk-2","model":"` + testServedModel + `"}`
+	client := &http.Client{Transport: eventWithErrorTransport{payload: backendEvent + unterminated}}
+	proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"`+testPrefix+`","messages":[],"stream":true}`))
+	// The handlers expect the request ID the httplog middleware sets.
+	req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
+	rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
+	proxy.chat().ServeHTTP(rec, req)
+
+	if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
+		t.Errorf("statuses written: want only the 200 the stream started with, got %v", rec.statuses)
+	}
+	if want := streamChunk(testPrefix, testServedModel); rec.Body.String() != want {
+		t.Errorf("body: want the complete event the read delivered %q, got %q", want, rec.Body.String())
 	}
 }
 

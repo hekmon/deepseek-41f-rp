@@ -497,6 +497,20 @@ const (
 	secondSignalChildEnv = "DEEPSEEK41F_RP_TEST_SECOND_SIGNAL_CHILD"
 )
 
+// withoutProxyEnv returns env without the DEEPSEEK41F_RP_* variables it carries: the child process
+// reads its configuration from its environment, so a value the test does not set reaches it from
+// the shell that started the test unless it is taken out here.
+func withoutProxyEnv(env []string) []string {
+	clean := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "DEEPSEEK41F_RP_") {
+			continue
+		}
+		clean = append(clean, entry)
+	}
+	return clean
+}
+
 // TestSecondSignalTerminates covers what a second SIGINT does while the proxy drains the requests in
 // flight: the first signal started the graceful shutdown and replaced the signal handling it
 // needed, so the second ends the process at once instead of waiting for the three minutes of the
@@ -512,7 +526,7 @@ func TestSecondSignalTerminates(t *testing.T) {
 	// driving one. Both its output and its logs come back on one pipe.
 	reader, writer := io.Pipe()
 	child := exec.Command(os.Args[0], "-test.run=^TestSecondSignalTerminates$", "-test.timeout=0")
-	child.Env = append(os.Environ(), secondSignalChildEnv+"=1")
+	child.Env = append(withoutProxyEnv(os.Environ()), secondSignalChildEnv+"=1")
 	child.Stdout, child.Stderr = writer, writer
 	if err := child.Start(); err != nil {
 		t.Fatalf("start the child process: %v", err)
