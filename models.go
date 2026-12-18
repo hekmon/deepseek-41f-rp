@@ -39,7 +39,7 @@ func models(httpCli *http.Client, target *url.URL, cfg Config, profiles map[stri
 			httpError(ctx, w, http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 
 		// Read backend response
 		// Full body materialization is required to rewrite JSON fields in-place.

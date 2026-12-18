@@ -7,7 +7,9 @@ import (
 	"testing"
 )
 
-// testRoutes are the three completion routes, in the shape the model swap tests need.
+// modelRoute is one of the three completion routes, in the shape the model swap tests need:
+// its name, the path it is served at, the handler a test proxy builds for it and the request
+// body carrying a given model.
 type modelRoute struct {
 	name    string
 	path    string

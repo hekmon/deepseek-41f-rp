@@ -261,7 +261,7 @@ func TestHealthAndPassthrough(t *testing.T) {
 			w.Header().Set("X-Resp", "yes")
 			w.Header().Set("Proxy-Authenticate", "Basic")
 			w.WriteHeader(http.StatusCreated)
-			io.WriteString(w, responseBody)
+			_, _ = io.WriteString(w, responseBody)
 		})
 		proxy := newTestProxy(t, testConfig(), backend)
 		headers := http.Header{

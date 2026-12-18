@@ -257,7 +257,7 @@ func relayJSONResponse(ctx context.Context, w http.ResponseWriter, outResp *http
 	if stream {
 		copyHeaders(w, outResp)
 		w.WriteHeader(outResp.StatusCode)
-		if err := streamResponse(w, outResp.Body, logger, rewriteEvent); err != nil {
+		if err := streamResponse(w, outResp.Body, rewriteEvent); err != nil {
 			logger.Error("failed to stream response", slog.String("error", err.Error()))
 		}
 		return
@@ -520,7 +520,7 @@ func applySamplingDefaults(data map[string]any, enforce bool, logger *slog.Logge
 // through rewrite. Note: no explicit Flush() call is needed here — the httplog middleware
 // wraps the ResponseWriter and auto-flushes on every Write() when Content-Type is a
 // streamable type (e.g. text/event-stream).
-func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, logger *slog.Logger, rewrite func([]byte) []byte) error {
+func streamResponse(w http.ResponseWriter, backendBody io.ReadCloser, rewrite func([]byte) []byte) error {
 	buf := make([]byte, 0, 4096)
 	temp := make([]byte, 4096)
 

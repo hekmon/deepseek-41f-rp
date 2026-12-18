@@ -11,6 +11,9 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
+// passthrough handles every path the proxy does not serve itself: it forwards the request to
+// the backend's address with its method, query string, body and end-to-end headers as they
+// come (hop-by-hop headers removed), then relays the backend's status, headers and body.
 func passthrough(httpCli *http.Client, target *url.URL) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Prepare
@@ -33,7 +36,7 @@ func passthrough(httpCli *http.Client, target *url.URL) http.HandlerFunc {
 			}
 			return
 		}
-		defer outResp.Body.Close()
+		defer func() { _ = outResp.Body.Close() }()
 		copyHeaders(w, outResp)
 		w.WriteHeader(outResp.StatusCode)
 		if _, err = io.Copy(w, outResp.Body); err != nil {

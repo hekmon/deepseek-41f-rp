@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestApplySamplingParams(t *testing.T) {
+func TestApplySamplingDefaults(t *testing.T) {
 	logger := testLogger()
 
 	tests := []struct {

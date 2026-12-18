@@ -118,7 +118,7 @@ func printExitError(logs io.Writer, err error) {
 	if isJournalStream(logs) {
 		prefix = journalPriority(slog.LevelError)
 	}
-	fmt.Fprintln(logs, prefix+"deepseek-41f-rp:", err)
+	_, _ = fmt.Fprintln(logs, prefix+"deepseek-41f-rp:", err)
 }
 
 // errorLog receives what net/http logs (http.Server.ErrorLog), and logs it through slog, so that

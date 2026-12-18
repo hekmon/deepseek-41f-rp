@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -64,11 +63,6 @@ func (c Config) offWireValue() string {
 		return offAliasChat
 	}
 	return offAliasNone
-}
-
-// LoadConfig parses the command line and the environment into a Config.
-func LoadConfig() (Config, error) {
-	return loadConfig(os.Args[1:], os.LookupEnv)
 }
 
 // configFlags returns the flags of the command line of the proxy. A new set at each call: a flag

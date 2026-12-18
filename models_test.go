@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// modelsEntry is the served model entry of a backend model list.
+// modelsBody builds the backend model list body a /v1/models answer carries, from its entries.
 func modelsBody(data ...any) string {
 	entries := make([]any, 0, len(data))
 	entries = append(entries, data...)

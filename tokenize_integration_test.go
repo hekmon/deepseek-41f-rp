@@ -23,8 +23,9 @@ import (
 // used as a fallback, so `set -a; . ./.backend.env; set +a` is enough.
 //
 // They assert count equality between /v1/chat/completions (usage.prompt_tokens) and
-// /tokenize (count), never absolute numbers, so they stay portable across tokenizers and
-// model revisions.
+// /tokenize (count), never absolute numbers, and they target a vLLM-shaped backend: one
+// whose messages-form /tokenize applies the chat template and answers with a numeric count.
+// A backend without that endpoint shape cannot run them.
 
 // bearerTransport injects an Authorization header into outgoing backend calls.
 type bearerTransport struct {
@@ -77,7 +78,7 @@ func integrationDiscoverModel(t *testing.T, client *http.Client, target *url.URL
 	if err != nil {
 		t.Fatalf("fetch /v1/models from backend: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("fetch /v1/models from backend: status %d", resp.StatusCode)
 	}

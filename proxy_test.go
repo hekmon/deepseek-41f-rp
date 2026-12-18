@@ -57,7 +57,7 @@ func newDiscardBackend(t *testing.T) *testBackend {
 	return newRecordingBackend(t, func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		io.WriteString(w, `{"object":"list"}`)
+		_, _ = io.WriteString(w, `{"object":"list"}`)
 	}, false)
 }
 
@@ -130,7 +130,7 @@ func jsonResponder(status int, body string, headers map[string]string) func(http
 			w.Header().Set(name, value)
 		}
 		w.WriteHeader(status)
-		io.WriteString(w, body)
+		_, _ = io.WriteString(w, body)
 	}
 }
 
@@ -140,7 +140,7 @@ func sseResponder(events ...string) func(http.ResponseWriter) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		for _, event := range events {
-			io.WriteString(w, event)
+			_, _ = io.WriteString(w, event)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}

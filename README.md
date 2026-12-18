@@ -64,7 +64,7 @@ The proxy refuses to start with an empty served model name, virtual model prefix
 | Route | What you get |
 |-------|--------------|
 | `POST /v1/chat/completions` | Your chosen reasoning effort and the recommended sampling values applied, reasoning text mirrored into both fields, streaming supported |
-| `POST /v1/responses` | Your chosen reasoning effort and the recommended sampling values applied, `response.model` corrected on streams |
+| `POST /v1/responses` | Your chosen reasoning effort and the recommended sampling values applied, the `model` rewritten to the virtual model name in a normal response and in every streamed event (`response.model`), streaming supported |
 | `POST /v1/completions` | The virtual model name swapped only — text completions have no reasoning channel |
 | `POST /tokenize` | The virtual model name swapped, and the same effort and reasoning treatment as a chat request when the body carries a `messages` array |
 | `GET /v1/models` | The backend's model list plus one entry per virtual model |
@@ -122,7 +122,7 @@ Where the value is read from:
 - **Chat Completions:** the top-level `reasoning_effort` member of the request.
 - **Responses:** the `effort` member of the request's `reasoning` object. Other members of that object are kept. A `reasoning` member that is absent or `null` is treated as an empty object; one that is present and is neither an object nor `null` is refused with HTTP 400.
 
-Both routes send the effort as the backend expects it and remove any effort or thinking member your client sent, so the effort your chosen model calls for is always the one applied. Every other `chat_template_kwargs` member you send is kept; a `chat_template_kwargs` that is present and neither an object nor `null` is refused with HTTP 400.
+Both routes send the effort as the backend expects it and remove any effort or thinking member your client sent, so the effort your chosen model calls for is always the one applied. Every other `chat_template_kwargs` member you send is kept; a `chat_template_kwargs` that is present and neither an object nor `null` is refused with HTTP 400, on both routes and on a messages-form `/tokenize` request naming a virtual model.
 
 ### Reasoning off
 
@@ -153,7 +153,7 @@ Whatever the backend calls its model, you always see the virtual model name you 
 
 ## `/v1/models`
 
-The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502.
+The backend's model list, plus one entry per virtual model. Each virtual entry carries the served model's own metadata and, when the backend publishes reasoning support for it, an adapted `reasoning` block: the base model advertises the whole ladder with `medium` as the default and, when `--enable-extended-models` is on, `<prefix>-instruct` advertises no reasoning and each `<prefix>-thinking-<level>` advertises only its own level as the default. If the backend does not list the served model, `/v1/models` answers HTTP 502. A backend 2xx body that is not a JSON object is answered with HTTP 500, and a body with no reference list to clone the served entry from — no `models` or `data` array, or an empty one — is relayed unchanged.
 
 ## Token Counting
 
@@ -281,7 +281,7 @@ go vet ./... && go test -race ./...
 
 The unit suite needs no network, no credentials and no backend: it starts its own stand-in backend inside the test process.
 
-Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend and is gated on an environment variable:
+Count-level equality between `/tokenize` and chat `usage.prompt_tokens` needs a live backend, and the live integration tests require a vLLM-shaped one: a messages-form `/tokenize` answering with a numeric `count`. They are gated on an environment variable:
 
 ```bash
 DEEPSEEK41F_RP_TEST_TARGET_URL="http://127.0.0.1:8000" go test -run Integration -v .

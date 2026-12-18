@@ -9,15 +9,6 @@ import (
 	"runtime/debug"
 )
 
-// Module returns the version of the module the proxy was built from: for what expects a plain
-// version, such as a log field a collector indexes.
-func Module() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		return info.Main.Version
-	}
-	return "unknown"
-}
-
 // String returns the version of the proxy for humans (--version, logs): the module version, the
 // Go version and the platform it was built for.
 func String() string {

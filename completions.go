@@ -179,7 +179,7 @@ func transform(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		if outResp == nil {
 			return
 		}
-		defer outResp.Body.Close()
+		defer func() { _ = outResp.Body.Close() }()
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return rewriteChatResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixChatSSEEvent(event, profile.Name, logger) },
@@ -236,7 +236,7 @@ func responses(httpCli *http.Client, target *url.URL, cfg Config, profiles map[s
 		if outResp == nil {
 			return
 		}
-		defer outResp.Body.Close()
+		defer func() { _ = outResp.Body.Close() }()
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixResponsesSSEEvent(event, profile.Name, logger) },
@@ -280,7 +280,7 @@ func legacyCompletions(httpCli *http.Client, target *url.URL, cfg Config, profil
 		if outResp == nil {
 			return
 		}
-		defer outResp.Body.Close()
+		defer func() { _ = outResp.Body.Close() }()
 		relayJSONResponse(ctx, w, outResp, stream,
 			func(body []byte) []byte { return fixModelNameInResponse(body, profile.Name, logger) },
 			func(event []byte) []byte { return fixModelNameInSSE(event, profile.Name, logger) },

@@ -1,0 +1,8 @@
+# What the image build never reads: the repository's history and working files, the
+# documentation, and the binary a local build leaves in the root. The Go sources, go.mod,
+# go.sum and their package directories stay in the context, since the build compiles them.
+.git
+.conductor
+.tidet*
+deepseek-41f-rp
+*.md

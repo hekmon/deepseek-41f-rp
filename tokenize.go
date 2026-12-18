@@ -84,7 +84,7 @@ func tokenize(httpCli *http.Client, target *url.URL, cfg Config, profiles map[st
 		if outResp == nil {
 			return
 		}
-		defer outResp.Body.Close()
+		defer func() { _ = outResp.Body.Close() }()
 		// The backend response is relayed with its status and its body bytes, headers
 		// included but hop-by-hop headers removed.
 		responseBody, err := io.ReadAll(outResp.Body)
