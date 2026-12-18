@@ -305,8 +305,8 @@ func isMessagesForm(data map[string]any) bool {
 // relayBody writes a materialised backend response to the client: its status, its headers
 // with hop-by-hop headers removed, and its body bytes. A body the proxy rewrote has a length of
 // its own, so the Content-Length the backend declared, when it declared one, is replaced by the
-// length of the bytes written; a backend that declared none gets none, as the response the proxy
-// writes is framed the same way the backend's was.
+// length of the bytes written; when the backend declared none the proxy adds no Content-Length,
+// and the HTTP server frames the response.
 func relayBody(w http.ResponseWriter, resp *http.Response, body []byte, logger *slog.Logger) {
 	copyHeaders(w, resp)
 	if resp.Header.Get("Content-Length") != "" {
