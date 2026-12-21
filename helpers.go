@@ -215,24 +215,41 @@ func parseJSONObject(body []byte) (map[string]any, error) {
 	return data, nil
 }
 
-// readJSONObject reads the request body within limit bytes and parses it as a JSON object.
-// The second return value is the status code to answer with, 0 on success. A body the client sent
-// wrong — over the limit, cut short, or not a JSON object — is the client's own failure, and is
-// logged as a warning: the errors the proxy logs as an error are its own.
-func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger, limit int64) (map[string]any, int) {
+// readJSONObject reads the request body within limit bytes and parses it as a JSON object. The
+// raw body comes back as it was read, for the requests the proxy forwards unchanged. The third
+// return value is the status code to answer with, 0 on success. A body the client sent wrong —
+// over the limit, cut short, or not a JSON object — is the client's own failure, and is logged as
+// a warning: the errors the proxy logs as an error are its own.
+func readJSONObject(w http.ResponseWriter, r *http.Request, logger *slog.Logger, limit int64) ([]byte, map[string]any, int) {
 	// Full body materialization is required to rewrite JSON fields in-place.
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	requestBody, err := io.ReadAll(r.Body)
 	if err != nil {
 		logger.Warn("failed to read body", slog.String("error", err.Error()))
-		return nil, readBodyStatusCode(err)
+		return nil, nil, readBodyStatusCode(err)
 	}
 	data, err := parseJSONObject(requestBody)
 	if err != nil {
 		logger.Warn("failed to parse body as a JSON object", slog.String("error", err.Error()))
-		return nil, http.StatusBadRequest
+		return nil, nil, http.StatusBadRequest
 	}
-	return data, 0
+	return requestBody, data, 0
+}
+
+// forwardModelPassthrough sends a request naming a model the proxy does not serve to the backend
+// with the body bytes the client sent, and relays the backend's answer to the client as it
+// arrives, with its status and its headers. What that model is, and what the answer means, is the
+// backend's business: neither the body nor the answer is parsed, rewritten, or bounded by the cap
+// of the bodies the proxy reads into memory.
+func forwardModelPassthrough(w http.ResponseWriter, r *http.Request, httpCli *http.Client, target *url.URL,
+	modelName string, requestBody []byte, logger *slog.Logger) {
+	logger.Info("forwarding another backend model unchanged", slog.String("model", modelName))
+	outResp := sendUpstream(w, r, httpCli, target, requestBody, logger)
+	if outResp == nil {
+		return
+	}
+	defer func() { _ = outResp.Body.Close() }()
+	relayStream(w, outResp, logger)
 }
 
 // transportErrorStatus returns the status the proxy answers a client with when a request

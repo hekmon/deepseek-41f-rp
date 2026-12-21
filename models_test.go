@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -40,14 +42,16 @@ func modelsByID(t *testing.T, body string) map[string]map[string]any {
 }
 
 // TestModelsVirtualList covers the virtual model list: one entry per virtual model, cloned
-// from the served model's entry, with every other top-level member left as it was.
+// from the served model's entry, the other models the backend lists kept as they came, and
+// every other top-level member left as it was.
 func TestModelsVirtualList(t *testing.T) {
 	servedEntry := servedModelEntry()
+	otherEntry := map[string]any{"id": "another-served-model", "object": "model"}
 	backendBody := marshalJSONNoTest(map[string]any{
 		"object": "list",
 		"data": []any{
 			servedEntry,
-			map[string]any{"id": "another-served-model", "object": "model"},
+			otherEntry,
 		},
 		"extra": map[string]any{"keep": true},
 	})
@@ -69,8 +73,9 @@ func TestModelsVirtualList(t *testing.T) {
 	}
 	entries := modelsByID(t, body)
 	virtualModels := virtualModelNames(testPrefix, true)
-	if len(entries) != len(virtualModels) {
-		t.Errorf("data: got %d entries, want %d (%v)", len(entries), len(virtualModels), virtualModels)
+	if len(entries) != len(virtualModels)+1 {
+		t.Errorf("data: got %d entries, want the %d virtual models and the other backend model (%v)",
+			len(entries), len(virtualModels), virtualModels)
 	}
 	for _, virtualModel := range virtualModels {
 		entry, present := entries[virtualModel]
@@ -87,8 +92,9 @@ func TestModelsVirtualList(t *testing.T) {
 			t.Errorf("entry %q: want %v, got %v", virtualModel, want, entry)
 		}
 	}
-	if _, present := entries["another-served-model"]; present {
-		t.Error("data: only the virtual models may be listed")
+	if got := entries["another-served-model"]; !reflect.DeepEqual(got, otherEntry) {
+		t.Errorf("entry %q: want the backend entry unchanged %v, got %v",
+			"another-served-model", otherEntry, got)
 	}
 
 	// The served entry is read from the backend models array when the backend sends one,
@@ -96,11 +102,12 @@ func TestModelsVirtualList(t *testing.T) {
 	t.Run("the models array is the reference list", func(t *testing.T) {
 		servedEntry := servedModelEntry()
 		servedEntry["max_model_len"] = float64(4096)
+		otherEntry := map[string]any{"id": "another-served-model", "max_model_len": float64(2)}
 		backendBody := marshalJSONNoTest(map[string]any{
 			"object": "list",
 			"models": []any{
 				servedEntry,
-				map[string]any{"id": "another-served-model", "max_model_len": float64(2)},
+				otherEntry,
 			},
 			"data": []any{
 				map[string]any{"id": "not-the-served-model", "object": "model", "max_model_len": float64(1)},
@@ -114,8 +121,9 @@ func TestModelsVirtualList(t *testing.T) {
 
 		entries := modelsByID(t, body)
 		virtualModels := virtualModelNames(testPrefix, true)
-		if len(entries) != len(virtualModels) {
-			t.Errorf("data: got %d entries, want %d (%v)", len(entries), len(virtualModels), virtualModels)
+		if len(entries) != len(virtualModels)+1 {
+			t.Errorf("data: got %d entries, want the %d virtual models and the other backend model (%v)",
+				len(entries), len(virtualModels), virtualModels)
 		}
 		for _, virtualModel := range virtualModels {
 			entry, present := entries[virtualModel]
@@ -128,10 +136,14 @@ func TestModelsVirtualList(t *testing.T) {
 				t.Errorf("entry %q: max_model_len: want 4096 from the models reference, got %v", virtualModel, got)
 			}
 		}
-		for _, backendID := range []string{"another-served-model", "not-the-served-model"} {
-			if _, present := entries[backendID]; present {
-				t.Errorf("data: only the virtual models may be listed, found %q", backendID)
-			}
+		// The other entry of the reference list is kept; an entry only the data array lists
+		// is not part of the list the proxy answers with.
+		if got := entries["another-served-model"]; !reflect.DeepEqual(got, otherEntry) {
+			t.Errorf("entry %q: want the backend entry unchanged %v, got %v",
+				"another-served-model", otherEntry, got)
+		}
+		if _, present := entries["not-the-served-model"]; present {
+			t.Error("data: an entry the reference list does not hold may not be listed")
 		}
 		response := decodeObject(t, body)
 		if !reflect.DeepEqual(response["models"], response["data"]) {
@@ -427,9 +439,9 @@ func TestModelsMirrorDuplicate(t *testing.T) {
 	})
 }
 
-// TestModelsEdgeCases covers the degenerate backend model lists: an empty or missing data
-// member relayed as it is, a body that is not a JSON object answered with HTTP 500, and a
-// served model the backend does not list answered with HTTP 502.
+// TestModelsEdgeCases covers the degenerate backend model lists: an empty or missing
+// reference list relayed as it is, a body that is not a JSON object answered with HTTP 500,
+// and a list without the served model relayed as it is rather than answered with an error.
 func TestModelsEdgeCases(t *testing.T) {
 	t.Run("relayed unchanged", func(t *testing.T) {
 		bodies := []struct {
@@ -481,39 +493,239 @@ func TestModelsEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("served model missing from the backend list answers 502", func(t *testing.T) {
-		proxy := newJSONProxy(t, testConfig(), http.StatusOK,
-			modelsBody(map[string]any{"id": "another-model", "object": "model"}))
+	// A list without the served model has no entry to clone the virtual models from: the
+	// backend's own answer is relayed as it came, with no virtual entry added to it.
+	t.Run("served model missing from the backend list is relayed unchanged", func(t *testing.T) {
+		backendBody := modelsBody(map[string]any{"id": "another-model", "object": "model"})
+		proxy := newJSONProxy(t, testConfig(), http.StatusOK, backendBody)
 		status, body, _ := fetchModels(t, proxy)
-		if status != http.StatusBadGateway {
-			t.Errorf("status: want 502, got %d (body %s)", status, body)
+		if status != http.StatusOK {
+			t.Errorf("status: want the backend status 200, got %d (body %s)", status, body)
+		}
+		if body != backendBody {
+			t.Errorf("body: want the backend body unchanged %s, got %s", backendBody, body)
 		}
 	})
 
 	// The served entry is looked up in the models reference list when the backend sends
-	// one, so a data array that has it does not save a missing models entry.
-	t.Run("served model missing from the models reference list answers 502", func(t *testing.T) {
-		body := marshalJSONNoTest(map[string]any{
+	// one, so a data array that has it does not save a missing models entry: the list the
+	// proxy would answer with is the reference list, and it holds no entry to clone.
+	t.Run("served model missing from the models reference list is relayed unchanged", func(t *testing.T) {
+		backendBody := marshalJSONNoTest(map[string]any{
 			"object": "list",
 			"data":   []any{servedModelEntry()},
 			"models": []any{map[string]any{"id": "another-model", "object": "model"}},
 		})
-		proxy := newJSONProxy(t, testConfig(), http.StatusOK, body)
+		proxy := newJSONProxy(t, testConfig(), http.StatusOK, backendBody)
 		status, responseBody, _ := fetchModels(t, proxy)
-		if status != http.StatusBadGateway {
-			t.Errorf("status: want 502, got %d (body %s)", status, responseBody)
+		if status != http.StatusOK {
+			t.Errorf("status: want the backend status 200, got %d (body %s)", status, responseBody)
+		}
+		if responseBody != backendBody {
+			t.Errorf("body: want the backend body unchanged %s, got %s", backendBody, responseBody)
 		}
 	})
 
-	t.Run("served model missing from a models-only body answers 502", func(t *testing.T) {
-		body := marshalJSONNoTest(map[string]any{
+	t.Run("served model missing from a models-only body is relayed unchanged", func(t *testing.T) {
+		backendBody := marshalJSONNoTest(map[string]any{
 			"object": "list",
 			"models": []any{map[string]any{"id": "another-model", "object": "model"}},
 		})
-		proxy := newJSONProxy(t, testConfig(), http.StatusOK, body)
+		proxy := newJSONProxy(t, testConfig(), http.StatusOK, backendBody)
 		status, responseBody, _ := fetchModels(t, proxy)
-		if status != http.StatusBadGateway {
-			t.Errorf("status: want 502, got %d (body %s)", status, responseBody)
+		if status != http.StatusOK {
+			t.Errorf("status: want the backend status 200, got %d (body %s)", status, responseBody)
+		}
+		if responseBody != backendBody {
+			t.Errorf("body: want the backend body unchanged %s, got %s", backendBody, responseBody)
+		}
+	})
+}
+
+// TestModelsKeepsOtherModels covers the other models a backend lists beside the served one:
+// each served-model entry is replaced in place by the virtual models, cloned from it, and
+// every other entry is kept unchanged in the same relative order — before, between and after
+// the served entries. The models member mirrors data when the backend sent one, and the other
+// top-level members are left as they were.
+func TestModelsKeepsOtherModels(t *testing.T) {
+	before := map[string]any{"id": "Qwen/Qwen3-8B", "object": "model", "max_model_len": float64(32768)}
+	between := map[string]any{"id": "meta-llama/Llama-3-8B", "object": "model", "owned_by": "vllm"}
+	after := map[string]any{"id": "text-embedding-model", "object": "model", "created": float64(1700000001)}
+	servedEntry := servedModelEntry()
+	virtualModels := virtualModelNames(testPrefix, true)
+
+	// wantOrder is the order the proxy answers with: every other entry stays where the
+	// backend put it, and the served entry becomes the virtual models in the registry order.
+	wantOrder := func(otherEntries []map[string]any, servedPositions map[int]bool) []string {
+		order := make([]string, 0, len(otherEntries)+len(virtualModels))
+		next := 0
+		for position := 0; position < len(otherEntries)+len(servedPositions); position++ {
+			if servedPositions[position] {
+				order = append(order, virtualModels...)
+				continue
+			}
+			order = append(order, otherEntries[next]["id"].(string))
+			next++
+		}
+		return order
+	}
+
+	for _, tt := range []struct {
+		name string
+		// backendList is the reference list as the backend sends it.
+		backendList []any
+		// others are the entries of the reference list that are not the served model, in
+		// the order they appear in it.
+		others []map[string]any
+		// servedAt says which positions of the reference list hold the served model.
+		servedAt map[int]bool
+		// mirror says whether the backend also lists its models under a models member.
+		mirror bool
+	}{
+		{
+			name:        "other models before, between and after the served entries",
+			backendList: []any{before, servedEntry, between, servedModelEntry(), after},
+			others:      []map[string]any{before, between, after},
+			servedAt:    map[int]bool{1: true, 3: true},
+			mirror:      true,
+		},
+		{
+			name:        "a data-only body",
+			backendList: []any{before, servedEntry, after},
+			others:      []map[string]any{before, after},
+			servedAt:    map[int]bool{1: true},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{"object": "list", "data": tt.backendList, "extra": map[string]any{"keep": true}}
+			if tt.mirror {
+				body["models"] = tt.backendList
+			}
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, marshalJSONNoTest(body))
+			status, responseBody, _ := fetchModels(t, proxy)
+			if status != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", status, responseBody)
+			}
+
+			// The order is that of the reference list, the virtual models taking the place
+			// of each served entry: an entry the backend lists twice gives every virtual
+			// model twice, which the order tells.
+			wantIDs := wantOrder(tt.others, tt.servedAt)
+			if got := modelIDsInOrder(t, responseBody); !reflect.DeepEqual(got, wantIDs) {
+				t.Errorf("data order:\nwant %v\ngot  %v", wantIDs, got)
+			}
+			// entriesByID indexes the data entries by id, keeping the first of a repeated
+			// one: a list of the served entry twice carries every virtual model twice.
+			data, isArray := decodeObject(t, responseBody)["data"].([]any)
+			if !isArray {
+				t.Fatalf("data: want an array, got %s", responseBody)
+			}
+			entries := make(map[string]map[string]any, len(data))
+			for _, rawEntry := range data {
+				entry, isObject := rawEntry.(map[string]any)
+				if !isObject {
+					t.Fatalf("data entry: want an object, got %v", rawEntry)
+				}
+				id, isString := entry["id"].(string)
+				if !isString {
+					t.Fatalf("data entry: want a string id, got %v", entry)
+				}
+				if _, seen := entries[id]; !seen {
+					entries[id] = entry
+				}
+			}
+			// Every other entry is copied unchanged.
+			for _, other := range tt.others {
+				id := other["id"].(string)
+				if got := entries[id]; !reflect.DeepEqual(got, other) {
+					t.Errorf("entry %q: want the backend entry unchanged %v, got %v", id, other, got)
+				}
+			}
+			// Each served entry became one entry per virtual model, cloned from it.
+			for _, virtualModel := range virtualModels {
+				entry, present := entries[virtualModel]
+				if !present {
+					t.Errorf("data: missing entry %q", virtualModel)
+					continue
+				}
+				if got := entry["max_model_len"]; got != servedEntry["max_model_len"] {
+					t.Errorf("entry %q: max_model_len: want the served model value %v, got %v",
+						virtualModel, servedEntry["max_model_len"], got)
+				}
+			}
+
+			response := decodeObject(t, responseBody)
+			if !reflect.DeepEqual(response["extra"], map[string]any{"keep": true}) {
+				t.Errorf("extra: want the backend member unchanged, got %v", response["extra"])
+			}
+			models, hasModels := response["models"]
+			if tt.mirror {
+				if !hasModels {
+					t.Errorf("models: want the copy of data the backend mirrors, got none")
+				} else if !reflect.DeepEqual(models, response["data"]) {
+					t.Errorf("models: want a copy of data, got %v versus %v", models, response["data"])
+				}
+			} else if hasModels {
+				t.Errorf("models: want it absent, the backend sent none, got %v", models)
+			}
+		})
+	}
+}
+
+// TestModelsMissingServedModel covers a backend /v1/models answer whose reference list holds
+// no entry of the served model: the proxy relays it as it came — status, headers with the
+// hop-by-hop ones removed and body bytes — with no virtual entry and no error of its own. A
+// body over the cap of the bodies the proxy reads into memory is answered with HTTP 502
+// before that relay, the cap outranking it.
+func TestModelsMissingServedModel(t *testing.T) {
+	backendBody := marshalJSONNoTest(map[string]any{
+		"object": "list",
+		"data": []any{
+			map[string]any{"id": "Qwen/Qwen3-8B", "object": "model", "max_model_len": float64(32768)},
+			map[string]any{"id": "meta-llama/Llama-3-8B", "object": "model"},
+		},
+		"extra": map[string]any{"keep": true},
+	})
+
+	backend := newTestBackend(t, jsonResponder(http.StatusOK, backendBody,
+		map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}))
+	proxy := newTestProxy(t, testConfig(), backend)
+	rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: want the backend status 200, got %d (body %s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Body.String(); got != backendBody {
+		t.Errorf("body: want the backend body unchanged %s, got %s", backendBody, got)
+	}
+	if got := rec.Header().Get("X-Test"); got != "kept" {
+		t.Errorf("X-Test: want kept, got %q", got)
+	}
+	if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+		t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+	}
+	// No virtual entry is added to a list that has no served entry to clone one from.
+	if entries := modelsByID(t, rec.Body.String()); len(entries) != 2 {
+		t.Errorf("data: want only the 2 backend models, got %v", entries)
+	}
+
+	// The cap of the bodies the proxy reads into memory is applied before the relay: a list
+	// without the served model that is over it is answered 502, with no part of it forwarded.
+	t.Run("a list without the served model over the cap answers 502", func(t *testing.T) {
+		const limit = 64
+		overCapBody := `{"data":[{"id":"another-model","pad":"` + strings.Repeat("x", limit) + `"}]}`
+		client := &http.Client{Transport: responseTransport{
+			status: http.StatusOK,
+			header: http.Header{"Content-Type": []string{"application/json"}},
+			body:   func() io.ReadCloser { return io.NopCloser(strings.NewReader(overCapBody)) },
+		}}
+		proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+		proxy.limits.response = limit
+		rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status: want 502, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "another-model") {
+			t.Errorf("body: want no part of the backend body, got %s", rec.Body.String())
 		}
 	})
 }

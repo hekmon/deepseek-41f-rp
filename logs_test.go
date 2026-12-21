@@ -486,11 +486,11 @@ func TestHandlerLogEvents(t *testing.T) {
 				wantLog:  []string{"level=WARN", `msg="failed to parse body as a JSON object"`},
 			},
 			{
-				name:     "a model the proxy does not serve",
+				name:     "the served model name itself",
 				path:     "/v1/completions",
-				body:     `{"model":"some-other-model","prompt":"hello"}`,
+				body:     `{"model":"` + testServedModel + `","prompt":"hello"}`,
 				wantCode: http.StatusBadRequest,
-				wantLog:  []string{"level=WARN", `msg="unsupported model"`, "model=some-other-model"},
+				wantLog:  []string{"level=WARN", `msg="unsupported model"`, "model=" + testServedModel},
 			},
 			{
 				name:     "a reasoning effort the proxy cannot read",
@@ -500,9 +500,9 @@ func TestHandlerLogEvents(t *testing.T) {
 				wantLog:  []string{"level=WARN", `msg="invalid reasoning effort"`},
 			},
 			{
-				name:     "a tokenize model the proxy does not serve",
+				name:     "the served model name itself on tokenize",
 				path:     "/tokenize",
-				body:     `{"model":"some-other-model","prompt":"hello"}`,
+				body:     `{"model":"` + testServedModel + `","prompt":"hello"}`,
 				wantCode: http.StatusBadRequest,
 				wantLog:  []string{"level=WARN", `msg="tokenize request received with an invalid model name"`},
 			},

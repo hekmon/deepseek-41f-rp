@@ -855,6 +855,235 @@ func TestStreamingEventInFailedRead(t *testing.T) {
 	}
 }
 
+// flushGatedBody yields its first chunk, waits for the proxy to have flushed what it wrote to the
+// client, and only then yields the chunk after it: a relay that reads the whole answer into
+// memory before writing it never gets the second chunk, and the read fails rather than hangs.
+type flushGatedBody struct {
+	chunks []string
+	// release is closed once the proxy flushed the first chunk to the client.
+	release <-chan struct{}
+	// waitTimeout is how long the body waits for that flush before failing the read.
+	waitTimeout time.Duration
+	read        int
+}
+
+func (b *flushGatedBody) Read(p []byte) (int, error) {
+	switch b.read {
+	case 0:
+		b.read++
+		return copy(p, b.chunks[0]), nil
+	case 1:
+		timer := time.NewTimer(b.waitTimeout)
+		defer timer.Stop()
+		select {
+		case <-b.release:
+		case <-timer.C:
+			return 0, errors.New("the first chunk was not flushed to the client")
+		}
+		b.read++
+		return copy(p, b.chunks[1]), nil
+	}
+	return 0, io.EOF
+}
+
+func (b *flushGatedBody) Close() error { return nil }
+
+// flushReleasingRecorder is a ResponseRecorder that releases the backend body it is handed the
+// first time the handler flushes what it wrote to the client.
+type flushReleasingRecorder struct {
+	*httptest.ResponseRecorder
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *flushReleasingRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.once.Do(func() { close(r.release) })
+}
+
+// TestNonVirtualModelResponsePassthrough covers the answer to a request naming a model the proxy
+// does not serve, on all four fixed JSON POST routes: the backend's status, its headers with the
+// hop-by-hop ones removed and its body bytes come back as they are, streamed as they arrive, with
+// no model name rewritten, no reasoning mirrored, no size cap applied and no error of the proxy
+// added where the answer already started.
+func TestNonVirtualModelResponsePassthrough(t *testing.T) {
+	// The answer names the backend's own model and carries reasoning in one field only: a relay
+	// that rewrote the model name or mirrored the reasoning would not give these bytes back.
+	const answer = `{"id":"1","object":"chat.completion","model":"Qwen/Qwen3-8B",` +
+		`"choices":[{"message":{"role":"assistant","content":"hi","reasoning_content":"because"}}]}`
+
+	t.Run("a non-streaming answer", func(t *testing.T) {
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusOK, answer,
+					map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path,
+					anotherModelPayload(t, route.name))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != answer {
+					t.Errorf("body: want the backend body unchanged %q, got %q", answer, got)
+				}
+				if got := rec.Header().Get("X-Test"); got != "kept" {
+					t.Errorf("X-Test: want kept, got %q", got)
+				}
+				if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+					t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+				}
+				if got := rec.Header().Get("Content-Type"); got != "application/json" {
+					t.Errorf("Content-Type: want the backend value, got %q", got)
+				}
+				// The length the backend declared is relayed as it is, the proxy writing the
+				// very bytes it describes.
+				if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(len(answer)); got != want {
+					t.Errorf("Content-Length: want the backend's %q relayed, got %q", want, got)
+				}
+			})
+		}
+	})
+
+	// A chunked answer reaches the client as the backend writes it: its first chunk is flushed
+	// before the proxy reads on, and the length the proxy invented would be a length the
+	// backend never declared.
+	t.Run("a chunked answer is relayed as it arrives", func(t *testing.T) {
+		chunks := []string{`{"id":"1","model":"Qwen/Qwen3-8B",`, `"choices":[]}`}
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				release := make(chan struct{})
+				client := &http.Client{Transport: responseTransport{
+					status: http.StatusOK,
+					header: http.Header{"Content-Type": []string{"application/json"}},
+					body: func() io.ReadCloser {
+						return &flushGatedBody{
+							chunks:      chunks,
+							release:     release,
+							waitTimeout: 2 * time.Second,
+						}
+					},
+				}}
+				proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+				req := httptest.NewRequest(http.MethodPost, route.path,
+					strings.NewReader(anotherModelPayload(t, route.name)))
+				// The handlers expect the request ID the httplog middleware sets.
+				req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
+				rec := &flushReleasingRecorder{
+					ResponseRecorder: httptest.NewRecorder(),
+					release:          release,
+				}
+				route.handler(proxy).ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got, want := rec.Body.String(), strings.Join(chunks, ""); got != want {
+					t.Errorf("body:\nwant %q\ngot  %q", want, got)
+				}
+				if !rec.Flushed {
+					t.Error("flush: want the relayed chunk flushed to the client")
+				}
+			})
+		}
+	})
+
+	// An event stream is relayed byte for byte, events naming the backend's own model included:
+	// nothing parses or rewrites it.
+	t.Run("an event stream", func(t *testing.T) {
+		events := streamChunk("Qwen/Qwen3-8B", "Qwen/Qwen3-8B") + "data: [DONE]\n\n"
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				backend := newTestBackend(t, sseResponder(events))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path,
+					anotherModelPayload(t, route.name))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != events {
+					t.Errorf("stream: want the backend events unchanged %q, got %q", events, got)
+				}
+			})
+		}
+	})
+
+	// A backend error keeps its own status, its headers and its body, as on any other route.
+	t.Run("a backend error status", func(t *testing.T) {
+		const errorBody = `{"error":{"message":"no such model","type":"invalid_request_error"}}`
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				backend := newTestBackend(t, jsonResponder(http.StatusNotFound, errorBody,
+					map[string]string{"X-Test": "kept", "Proxy-Authenticate": "Basic"}))
+				proxy := newTestProxy(t, testConfig(), backend)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path,
+					anotherModelPayload(t, route.name))
+				if rec.Code != http.StatusNotFound {
+					t.Errorf("status: want 404, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != errorBody {
+					t.Errorf("body: want the backend body unchanged %q, got %q", errorBody, got)
+				}
+				if got := rec.Header().Get("X-Test"); got != "kept" {
+					t.Errorf("X-Test: want kept, got %q", got)
+				}
+				if got := rec.Header().Get("Proxy-Authenticate"); got != "" {
+					t.Errorf("Proxy-Authenticate: want the hop-by-hop header removed, got %q", got)
+				}
+			})
+		}
+	})
+
+	// The answer is relayed as it arrives, not read into memory: the cap of the bodies the proxy
+	// reads into memory does not bound it, whatever the backend sends.
+	t.Run("a body over the response limit", func(t *testing.T) {
+		const limit = 64
+		overCapBody := `{"id":"1","model":"Qwen/Qwen3-8B","pad":"` + strings.Repeat("x", limit) + `"}`
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				client := &http.Client{Transport: responseTransport{
+					status: http.StatusOK,
+					body:   func() io.ReadCloser { return io.NopCloser(strings.NewReader(overCapBody)) },
+				}}
+				proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+				proxy.limits.response = limit
+				rec := proxy.postRaw(t, route.handler(proxy), route.path,
+					anotherModelPayload(t, route.name))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != overCapBody {
+					t.Errorf("body: want the backend body whole %q, got %q", overCapBody, got)
+				}
+			})
+		}
+	})
+
+	// A backend whose answer fails on its first read leaves the client the status and the
+	// headers the proxy already relayed, with no error of the proxy's own added to them.
+	t.Run("a backend failing its first read", func(t *testing.T) {
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				client := &http.Client{Transport: readErrorTransport{}}
+				proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
+				req := httptest.NewRequest(http.MethodPost, route.path,
+					strings.NewReader(anotherModelPayload(t, route.name)))
+				// The handlers expect the request ID the httplog middleware sets.
+				req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
+				rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
+				route.handler(proxy).ServeHTTP(rec, req)
+				if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
+					t.Errorf("statuses written: want only the 200 the answer started with, got %v", rec.statuses)
+				}
+				if rec.Code != http.StatusOK {
+					t.Errorf("status: want the backend status 200, got %d", rec.Code)
+				}
+				if got := rec.Body.String(); got != "" {
+					t.Errorf("body: want nothing relayed, got %q", got)
+				}
+			})
+		}
+	})
+}
+
 // TestNonObjectSuccessBody covers the relay of a non-streaming success response that is not
 // a JSON object: the status, the headers with hop-by-hop headers removed, and the body
 // bytes come back unchanged on the three completion routes.
@@ -898,13 +1127,15 @@ func TestNonObjectSuccessBody(t *testing.T) {
 	}
 }
 
-// TestModifiedRequestCounter covers the count of the requests the proxy rewrote: an accepted
-// request of each of the four mutating routes counts once, a rejected one counts nothing, and
-// a request whose backend cannot be reached counts, the proxy having rewritten it before
-// sending it.
+// TestModifiedRequestCounter covers the count of the requests the proxy modified: a request it
+// serves itself — a virtual-model request of each of the four routes, and the served-model fill
+// of a /tokenize request without a model name of its own — counts once, including when its
+// backend cannot be reached, the proxy having modified it before sending it. A request it
+// forwards unchanged, and one it answers before modifying it — refused with HTTP 400, or over
+// the request body cap — count nothing.
 func TestModifiedRequestCounter(t *testing.T) {
 	for _, route := range jsonRoutes() {
-		t.Run(route.name+"/accepted", func(t *testing.T) {
+		t.Run(route.name+"/a virtual model", func(t *testing.T) {
 			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
 			rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
 			if rec.Code != http.StatusOK {
@@ -915,16 +1146,41 @@ func TestModifiedRequestCounter(t *testing.T) {
 			}
 		})
 
-		t.Run(route.name+"/rejected", func(t *testing.T) {
+		t.Run(route.name+"/another model", func(t *testing.T) {
 			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
-			rec := proxy.postRaw(t, route.handler(proxy), route.path, `{"model":"some-other-model"}`)
+			rec := proxy.postRaw(t, route.handler(proxy), route.path,
+				anotherModelPayload(t, route.name))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			if got := proxy.modifiedRequests.Load(); got != 0 {
+				t.Errorf("modified requests: want none counted for a request forwarded unchanged, got %d", got)
+			}
+		})
+
+		t.Run(route.name+"/refused", func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+			rec := proxy.postRaw(t, route.handler(proxy), route.path,
+				`{"model":"`+testServedModel+`"}`)
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
 			}
 			if got := proxy.modifiedRequests.Load(); got != 0 {
-				t.Errorf("modified requests: want none counted for a rejected request, got %d", got)
+				t.Errorf("modified requests: want none counted for a refused request, got %d", got)
 			}
 			proxy.assertNoBackendRequest(t)
+		})
+
+		t.Run(route.name+"/a body over the cap", func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+			proxy.limits.request = 8
+			rec := proxy.postRaw(t, route.handler(proxy), route.path, route.body)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status: want 413, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			if got := proxy.modifiedRequests.Load(); got != 0 {
+				t.Errorf("modified requests: want none counted for a body refused whole, got %d", got)
+			}
 		})
 
 		t.Run(route.name+"/transport failure", func(t *testing.T) {
@@ -935,6 +1191,27 @@ func TestModifiedRequestCounter(t *testing.T) {
 			}
 			if got := proxy.modifiedRequests.Load(); got != 1 {
 				t.Errorf("modified requests: want the rewritten request counted, got %d", got)
+			}
+		})
+	}
+
+	// A /tokenize request without a model name of its own is served the served model, which
+	// the proxy writes: a modification, counted once.
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "model absent", body: `{"prompt":"hello"}`},
+		{name: "model empty", body: `{"model":"","prompt":"hello"}`},
+	} {
+		t.Run("tokenize/"+tt.name, func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"count":1}`)
+			rec := proxy.postRaw(t, proxy.tokenize(), "/tokenize", tt.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			if got := proxy.modifiedRequests.Load(); got != 1 {
+				t.Errorf("modified requests: want the filled served model counted once, got %d", got)
 			}
 		})
 	}
@@ -1022,7 +1299,7 @@ func TestRequestIDFromHTTPLogger(t *testing.T) {
 	if rec := send("/v1/chat/completions", `{"model":"`+testPrefix+`","messages":[]}`); rec.Code != http.StatusOK {
 		t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
 	}
-	rec := send("/v1/chat/completions", `{"model":"some-other-model","messages":[]}`)
+	rec := send("/v1/chat/completions", `{"model":"`+testServedModel+`","messages":[]}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
 	}
@@ -1041,7 +1318,7 @@ func TestRequestIDFromHTTPLogger(t *testing.T) {
 // error object holding the message, the type and the code of the status.
 func TestErrorBodyShape(t *testing.T) {
 	proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
-	rec := proxy.postRaw(t, proxy.chat(), "/v1/chat/completions", `{"model":"some-other-model"}`)
+	rec := proxy.postRaw(t, proxy.chat(), "/v1/chat/completions", `{"model":"`+testServedModel+`"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
 	}

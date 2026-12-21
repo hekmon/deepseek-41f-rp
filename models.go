@@ -97,30 +97,26 @@ func modelsHandler(httpCli *http.Client, target *url.URL, cfg Config, profiles m
 			return
 		}
 
-		// Find the served model in the reference list (the backend can serve several)
-		servedModel, found := findServedModel(referenceList, cfg.ServedModelName)
-		if !found {
-			logger.Error("backend is not serving expected model",
+		// Walk the reference list: every entry of the served model is replaced in place by
+		// one entry per virtual model, and every other model the backend lists is kept as it
+		// came, in the same relative order. A backend that does not serve the model this
+		// proxy forwards to has no entry of it to clone, so its list is relayed as it is.
+		modelList, servesServedModel := virtualModelList(referenceList, cfg.ServedModelName, profiles,
+			virtualModels)
+		if !servesServedModel {
+			logger.Warn("backend is not serving expected model, relaying its list as it is",
 				slog.String("expected", cfg.ServedModelName),
 			)
-			httpError(ctx, w, http.StatusBadGateway, logger)
+			relayBody(w, resp, body, logger)
 			return
 		}
 		logger.Debug("backend model found and validated", slog.String("model", cfg.ServedModelName))
 
-		// Create one entry per virtual model, cloned from the served model's entry
-		enrichedData := make([]any, 0, len(virtualModels))
-		for _, virtualModel := range virtualModels {
-			entry := maps.Clone(servedModel)
-			entry["id"] = virtualModel
-			adaptModelReasoning(entry, profiles[virtualModel])
-			enrichedData = append(enrichedData, entry)
-		}
-		modelsResp["data"] = enrichedData
-		// A backend that also lists its models under "models" keeps a copy of the
-		// adapted list
+		modelsResp["data"] = modelList
+		// A backend that also lists its models under "models" keeps a copy of the adapted
+		// list
 		if _, hasModels := modelsResp["models"]; hasModels {
-			modelsResp["models"] = enrichedData
+			modelsResp["models"] = modelList
 		}
 
 		// Marshal enriched response
@@ -150,22 +146,35 @@ func referenceListOf(modelsResp map[string]any) []any {
 	return nil
 }
 
-// findServedModel returns the backend entry whose id is the served model name.
-func findServedModel(entries []any, servedModel string) (map[string]any, bool) {
+// virtualModelList builds the model list the proxy answers /v1/models with, walking the
+// backend's reference list in order: every entry whose id is the served model name is replaced
+// in place by one entry per virtual model, cloned from it, and every other entry is copied
+// unchanged. It reports whether the list held an entry of the served model at all: without one
+// there is nothing to clone the virtual models from.
+func virtualModelList(entries []any, servedModel string, profiles map[string]ModelProfile,
+	virtualModels []string) ([]any, bool) {
+	modelList := make([]any, 0, len(entries)+len(virtualModels))
+	servesServedModel := false
 	for _, rawEntry := range entries {
 		entry, isObject := rawEntry.(map[string]any)
 		if !isObject {
+			modelList = append(modelList, rawEntry)
 			continue
 		}
 		id, isString := entry["id"].(string)
-		if !isString {
+		if !isString || id != servedModel {
+			modelList = append(modelList, rawEntry)
 			continue
 		}
-		if id == servedModel {
-			return entry, true
+		servesServedModel = true
+		for _, virtualModel := range virtualModels {
+			clone := maps.Clone(entry)
+			clone["id"] = virtualModel
+			adaptModelReasoning(clone, profiles[virtualModel])
+			modelList = append(modelList, clone)
 		}
 	}
-	return nil, false
+	return modelList, servesServedModel
 }
 
 // adaptModelReasoning rewrites the reasoning object of a virtual model entry:

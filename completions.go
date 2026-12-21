@@ -10,43 +10,108 @@ import (
 	"github.com/hekmon/httplog/v3"
 )
 
-// requireVirtualModel returns the virtual model the request names. It answers the client
-// with HTTP 400 and reports false when the model member is missing, is not a JSON string,
-// or is not a virtual model: a request the client sent wrong, which the proxy refuses, is logged
-// as a warning rather than as an error of its own.
-func requireVirtualModel(w http.ResponseWriter, r *http.Request, data map[string]any,
-	profiles map[string]ModelProfile, logger *slog.Logger) (ModelProfile, bool) {
-	ctx := r.Context()
-	modelName, isString := data["model"].(string)
-	if !isString {
-		logger.Warn("missing or invalid model in request body")
-		httpError(ctx, w, http.StatusBadRequest, logger)
-		return ModelProfile{}, false
-	}
-	profile, valid := profiles[modelName]
-	if !valid {
-		logger.Warn("unsupported model", slog.String("model", modelName))
-		httpError(ctx, w, http.StatusBadRequest, logger)
-		return ModelProfile{}, false
-	}
-	return profile, true
+// modelScope is what the proxy does with a request, from the model member its body carries.
+type modelScope int
+
+const (
+	// scopeVirtual is a request naming a defined virtual model: the proxy serves it itself,
+	// swapping the model name for the served one and applying that model's transforms.
+	scopeVirtual modelScope = iota
+	// scopePassthrough is a request naming any other model: the proxy forwards it unchanged
+	// and relays the answer unchanged, and the backend decides what that name is.
+	scopePassthrough
+	// scopeServedFill is a request naming no model of its own: the proxy names the served
+	// model for it.
+	scopeServedFill
+	// scopeInvalidModel is a request whose model member is missing, is not a JSON string, or
+	// is an empty string where the route fills no served model in.
+	scopeInvalidModel
+	// scopeServedModelName is a request naming the served model itself: the proxy refuses it
+	// rather than serve a DeepSeek model under a name it cannot tell from a backend model.
+	scopeServedModelName
+)
+
+// modelRequest is a request body the proxy read, with what it makes of the model it names.
+type modelRequest struct {
+	// rawBody is the request body as the client sent it, for a request the proxy forwards.
+	rawBody []byte
+	// data is the request body parsed as a JSON object.
+	data map[string]any
+	// scope is what the proxy does with the request.
+	scope modelScope
+	// profile is the virtual model of a modelScope virtual request.
+	profile ModelProfile
 }
 
-// readVirtualModelRequest reads the JSON object body of a completion request and resolves
-// the virtual model it names, answering the client itself and reporting false when either
-// step refuses the request.
-func readVirtualModelRequest(w http.ResponseWriter, r *http.Request, profiles map[string]ModelProfile,
-	logger *slog.Logger, bodyLimit int64) (map[string]any, ModelProfile, bool) {
-	data, statusCode := readJSONObject(w, r, logger, bodyLimit)
+// isPassthrough reports whether the proxy hands the request to the backend unchanged, naming a
+// model the proxy does not serve itself.
+func (m modelRequest) isPassthrough() bool {
+	return m.scope == scopePassthrough
+}
+
+// modelName returns the model name the request carries. A request the proxy forwards always
+// carries a non-empty JSON string model member, the classification having found one there.
+func (m modelRequest) modelName() string {
+	modelName, _ := m.data["model"].(string)
+	return modelName
+}
+
+// classifyModel classifies the model member of a parsed request body. A defined virtual model
+// name is a virtual-model request, even when the same string is also the served model name: the
+// virtual models are the proxy's own, and it serves them first. The served model name itself is
+// refused, so that a client reaches the proxy's DeepSeek handling through a name the proxy
+// recognizes and not through the backend's own, and any other non-empty name is left to the
+// backend. A model member that is missing, empty or not a JSON string is refused, except on the
+// routes that fill the served model in for an absent or empty name (servedFill).
+func classifyModel(data map[string]any, servedModel string, profiles map[string]ModelProfile,
+	servedFill bool) (modelScope, ModelProfile) {
+	rawModel, present := data["model"]
+	if !present && servedFill {
+		return scopeServedFill, ModelProfile{}
+	}
+	modelName, isString := rawModel.(string)
+	if !isString {
+		return scopeInvalidModel, ModelProfile{}
+	}
+	if profile, isVirtual := profiles[modelName]; isVirtual {
+		return scopeVirtual, profile
+	}
+	if modelName == servedModel {
+		return scopeServedModelName, ModelProfile{}
+	}
+	if modelName == "" {
+		if servedFill {
+			return scopeServedFill, ModelProfile{}
+		}
+		return scopeInvalidModel, ModelProfile{}
+	}
+	return scopePassthrough, ModelProfile{}
+}
+
+// readCompletionRequest reads the JSON object body of one of the three completion routes and
+// classifies the model it names, answering the client with HTTP 400 and reporting false when the
+// proxy refuses the request: a request the client sent wrong, logged as a warning rather than as
+// an error of its own.
+func readCompletionRequest(w http.ResponseWriter, r *http.Request, cfg Config, profiles map[string]ModelProfile,
+	logger *slog.Logger, bodyLimit int64) (modelRequest, bool) {
+	ctx := r.Context()
+	rawBody, data, statusCode := readJSONObject(w, r, logger, bodyLimit)
 	if statusCode != 0 {
-		httpError(r.Context(), w, statusCode, logger)
-		return nil, ModelProfile{}, false
+		httpError(ctx, w, statusCode, logger)
+		return modelRequest{}, false
 	}
-	profile, ok := requireVirtualModel(w, r, data, profiles, logger)
-	if !ok {
-		return nil, ModelProfile{}, false
+	scope, profile := classifyModel(data, cfg.ServedModelName, profiles, false)
+	switch scope {
+	case scopeInvalidModel:
+		logger.Warn("missing or invalid model in request body")
+		httpError(ctx, w, http.StatusBadRequest, logger)
+		return modelRequest{}, false
+	case scopeServedModelName:
+		logger.Warn("unsupported model", slog.String("model", cfg.ServedModelName))
+		httpError(ctx, w, http.StatusBadRequest, logger)
+		return modelRequest{}, false
 	}
-	return data, profile, true
+	return modelRequest{rawBody: rawBody, data: data, scope: scope, profile: profile}, true
 }
 
 // applyEffortOrAnswer validates the chat_template_kwargs member and applies the effort
@@ -91,10 +156,15 @@ func chatCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config, p
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
+		request, ok := readCompletionRequest(w, r, cfg, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
+		if request.isPassthrough() {
+			forwardModelPassthrough(w, r, httpCli, target, request.modelName(), request.rawBody, logger)
+			return
+		}
+		data, profile := request.data, request.profile
 		if !applyChatEffortOrAnswer(w, r, data, profile, offWireValue, logger) {
 			return
 		}
@@ -140,10 +210,15 @@ func responsesHandler(httpCli *http.Client, target *url.URL, cfg Config, profile
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
+		request, ok := readCompletionRequest(w, r, cfg, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
+		if request.isPassthrough() {
+			forwardModelPassthrough(w, r, httpCli, target, request.modelName(), request.rawBody, logger)
+			return
+		}
+		data, profile := request.data, request.profile
 		if !applyResponsesEffortOrAnswer(w, r, data, profile, offWireValue, logger) {
 			return
 		}
@@ -185,10 +260,15 @@ func legacyCompletionsHandler(httpCli *http.Client, target *url.URL, cfg Config,
 	return func(w http.ResponseWriter, r *http.Request) {
 		logger := logger.With(httplog.GetReqIDSLogAttr(r.Context()))
 		ctx := r.Context()
-		data, profile, ok := readVirtualModelRequest(w, r, profiles, logger, limits.request)
+		request, ok := readCompletionRequest(w, r, cfg, profiles, logger, limits.request)
 		if !ok {
 			return
 		}
+		if request.isPassthrough() {
+			forwardModelPassthrough(w, r, httpCli, target, request.modelName(), request.rawBody, logger)
+			return
+		}
+		data, profile := request.data, request.profile
 		stream := isStreaming(data)
 		logger.Info("legacy completions model matched",
 			slog.String("virtual_model", profile.Name),

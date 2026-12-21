@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -73,10 +74,13 @@ func responsesEffort(t *testing.T, model string) string {
 	return value.(string)
 }
 
-// TestUnknownModelRejected covers the rejected model names: the three completion routes
-// accept only a virtual model, and /tokenize also rejects a non-string model while it
-// accepts a missing or empty one.
+// TestUnknownModelRejected covers the model members the proxy refuses with HTTP 400 and no
+// backend request: a model that is missing, empty or not a JSON string, and the served model
+// name itself, which the proxy will not serve under a name it cannot tell from a backend
+// model. Another backend model name is not one of them: it is forwarded unchanged, and
+// TestModelRoutingClassification covers that.
 func TestUnknownModelRejected(t *testing.T) {
+	// The model members the three completion routes refuse: every one of them, on every route.
 	rejected := []struct {
 		name  string
 		model any
@@ -86,9 +90,8 @@ func TestUnknownModelRejected(t *testing.T) {
 		{name: "JSON boolean", model: true},
 		{name: "JSON array", model: []any{testPrefix}},
 		{name: "JSON object", model: map[string]any{"id": testPrefix}},
-		{name: "unknown string", model: "some-other-model"},
 		{name: "empty string", model: ""},
-		{name: "removed auto model", model: testPrefix + "-auto"},
+		{name: "the served model name", model: testServedModel},
 	}
 
 	for _, route := range modelRoutes {
@@ -134,6 +137,9 @@ func TestUnknownModelRejected(t *testing.T) {
 			t.Errorf("model: want %q, got %v", testServedModel, got)
 		}
 	})
+	// The model members /tokenize refuses: it fills the served model in for an absent or
+	// empty one, so what it refuses is a member that is present and is not a usable model
+	// name.
 	for _, tt := range []struct {
 		name string
 		body map[string]any
@@ -142,8 +148,8 @@ func TestUnknownModelRejected(t *testing.T) {
 		{name: "JSON null", body: map[string]any{"model": nil, "messages": []any{}}},
 		{name: "JSON boolean", body: map[string]any{"model": false, "messages": []any{}}},
 		{name: "JSON array", body: map[string]any{"model": []any{testPrefix}, "messages": []any{}}},
-		{name: "unknown string", body: map[string]any{"model": "some-other-model", "messages": []any{}}},
-		{name: "removed auto model", body: map[string]any{"model": testPrefix + "-auto", "messages": []any{}}},
+		{name: "JSON object", body: map[string]any{"model": map[string]any{"id": testPrefix}, "messages": []any{}}},
+		{name: "the served model name", body: map[string]any{"model": testServedModel, "messages": []any{}}},
 	} {
 		t.Run("tokenize/"+tt.name, func(t *testing.T) {
 			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"count":1}`)
@@ -154,6 +160,294 @@ func TestUnknownModelRejected(t *testing.T) {
 			proxy.assertNoBackendRequest(t)
 		})
 	}
+}
+
+// routeRequestBodies returns, for each of the four JSON POST routes, the body it carries a
+// model member in. A route the table leaves out fails the test that asks for it, so that a
+// renamed or new route cannot drop out of a test unnoticed.
+func routeRequestBody(t *testing.T, routeName string) map[string]any {
+	t.Helper()
+	bodies := map[string]func() map[string]any{
+		"chat completions": func() map[string]any { return map[string]any{"messages": []any{}} },
+		"responses":        func() map[string]any { return map[string]any{"input": "hello"} },
+		"completions":      func() map[string]any { return map[string]any{"prompt": "hello"} },
+		"tokenize":         func() map[string]any { return map[string]any{"prompt": "hello"} },
+	}
+	body, covered := bodies[routeName]
+	if !covered {
+		t.Fatalf("the route %q has no request body of its own here", routeName)
+	}
+	return body()
+}
+
+// TestModelRoutingClassification covers how the proxy classifies the model of a request on the
+// four fixed JSON POST routes. A defined virtual model name is the proxy's own, and it serves
+// it itself even when the same string is also the served model name; the served model name
+// itself is refused, so that the DeepSeek handling is reached through a name the proxy
+// recognizes and not through the backend's own; any other non-empty name is forwarded to the
+// backend unchanged, which decides what it is; and a model member that is missing, empty or not
+// a JSON string is refused, except on /tokenize, where an absent or empty one names the served
+// model.
+func TestModelRoutingClassification(t *testing.T) {
+	// What the proxy does with a request, and what the test checks of it.
+	const (
+		// served: the proxy serves the request itself, and the backend receives the served
+		// model name.
+		served = "served"
+		// refused: the proxy answers HTTP 400 and sends nothing.
+		refused = "refused"
+		// forwarded: the backend receives the body bytes the client sent.
+		forwarded = "forwarded"
+	)
+	cases := []struct {
+		name string
+		// model is the model member the body carries, and present is false for the case
+		// whose body carries none.
+		model   any
+		present bool
+		// completion is what the three completion routes do with this model member, and
+		// tokenize what /tokenize does with it.
+		completion string
+		tokenize   string
+	}{
+		{name: "a virtual model name", model: testPrefix, present: true,
+			completion: served, tokenize: served},
+		{name: "another model name", model: "Qwen/Qwen3-8B", present: true,
+			completion: forwarded, tokenize: forwarded},
+		{name: "the served model name", model: testServedModel, present: true,
+			completion: refused, tokenize: refused},
+		{name: "no model member", completion: refused, tokenize: served},
+		{name: "an empty model string", model: "", present: true,
+			completion: refused, tokenize: served},
+		{name: "a JSON number", model: 41, present: true, completion: refused, tokenize: refused},
+		{name: "a JSON null", model: nil, present: true, completion: refused, tokenize: refused},
+		{name: "a JSON boolean", model: true, present: true, completion: refused, tokenize: refused},
+		{name: "a JSON array", model: []any{testPrefix}, present: true,
+			completion: refused, tokenize: refused},
+		{name: "a JSON object", model: map[string]any{"id": testPrefix}, present: true,
+			completion: refused, tokenize: refused},
+	}
+	for _, route := range jsonRoutes() {
+		for _, tt := range cases {
+			want := tt.completion
+			if route.name == "tokenize" {
+				want = tt.tokenize
+			}
+			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
+				proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+				body := routeRequestBody(t, route.name)
+				if tt.present {
+					body["model"] = tt.model
+				}
+				sent := marshalJSON(t, body)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, sent)
+				switch want {
+				case served:
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					proxy.assertBackendRequestCount(t, 1)
+					if got := proxy.sentBody(t)["model"]; got != testServedModel {
+						t.Errorf("model: want the served model %q the proxy forwards as, got %v",
+							testServedModel, got)
+					}
+				case refused:
+					if rec.Code != http.StatusBadRequest {
+						t.Errorf("status: want 400, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					proxy.assertNoBackendRequest(t)
+				case forwarded:
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					proxy.assertBackendRequestCount(t, 1)
+					if got := string(proxy.backend.last(t).Body); got != sent {
+						t.Errorf("backend body: want the request unchanged %q, got %q", sent, got)
+					}
+				}
+			})
+		}
+	}
+
+	// A deployment whose virtual model prefix is the served model name itself names one
+	// string both ways: the virtual model wins, and the proxy serves the request itself
+	// instead of refusing the name it finds in its own registry.
+	t.Run("a virtual model name equal to the served model name", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.VirtualModelPrefix = testServedModel
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newJSONProxy(t, cfg, http.StatusOK, `{"id":"1"}`)
+				body := routeRequestBody(t, route.name)
+				body["model"] = testServedModel
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, marshalJSON(t, body))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				// A request the proxy served itself is one it rewrote, which it counts; a
+				// request forwarded unchanged is counted nowhere.
+				if got := proxy.modifiedRequests.Load(); got != 1 {
+					t.Errorf("modified requests: want the request served and counted, got %d", got)
+				}
+				proxy.assertBackendRequestCount(t, 1)
+			})
+		}
+
+		// The base model's transforms show the request was served by the proxy: the effort
+		// member and the sampling defaults are written, where a forwarded request would have
+		// carried its own members as they came.
+		t.Run("the base model transforms are applied", func(t *testing.T) {
+			proxy := newJSONProxy(t, cfg, http.StatusOK, `{"id":"1"}`)
+			rec := proxy.post(t, proxy.chat(), "/v1/chat/completions", map[string]any{
+				"model":    testServedModel,
+				"messages": []any{},
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			body := proxy.sentBody(t)
+			assertNumber(t, "chat_template_kwargs.reasoning_effort",
+				chatTemplateKwargsOf(t, body)["reasoning_effort"], float64(50))
+			assertNumber(t, "temperature", body["temperature"], 1.0)
+		})
+	})
+
+	// A body carrying the model member twice is read last-wins, as any JSON decoder reads a
+	// duplicated member: the last one is the model the proxy classifies.
+	t.Run("a duplicated model member is read last-wins", func(t *testing.T) {
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				// The route's own members, without a model of their own.
+				members := marshalJSON(t, routeRequestBody(t, route.name))
+				members = strings.TrimSuffix(strings.TrimPrefix(members, "{"), "}")
+				t.Run("virtual model last", func(t *testing.T) {
+					proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+					sent := `{"model":"Qwen/Qwen3-8B",` + members + `,"model":"` + testPrefix + `"}`
+					rec := proxy.postRaw(t, route.handler(proxy), route.path, sent)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					if got := proxy.sentBody(t)["model"]; got != testServedModel {
+						t.Errorf("model: want the served model %q, got %v", testServedModel, got)
+					}
+				})
+				t.Run("another model last", func(t *testing.T) {
+					proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+					sent := `{"model":"` + testPrefix + `",` + members + `,"model":"Qwen/Qwen3-8B"}`
+					rec := proxy.postRaw(t, route.handler(proxy), route.path, sent)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					if got := string(proxy.backend.last(t).Body); got != sent {
+						t.Errorf("backend body: want the request unchanged %q, got %q", sent, got)
+					}
+				})
+			})
+		}
+	})
+
+	// Without the extended gate a preset name is not a virtual model name: the backend
+	// decides what that string is.
+	t.Run("a preset name without the extended gate is another model name", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.EnableExtendedModels = false
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newJSONProxy(t, cfg, http.StatusOK, `{"id":"1"}`)
+				body := routeRequestBody(t, route.name)
+				body["model"] = testPrefix + "-thinking-low"
+				sent := marshalJSON(t, body)
+				rec := proxy.postRaw(t, route.handler(proxy), route.path, sent)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := string(proxy.backend.last(t).Body); got != sent {
+					t.Errorf("backend body: want the request unchanged %q, got %q", sent, got)
+				}
+			})
+		}
+	})
+}
+
+// anotherModelPayload returns the raw request body of the route named route, naming a model the
+// proxy does not serve. It carries the members the proxy would reject, rewrite or strip on a
+// virtual model — a reasoning effort and two thinking switches it would remove, a
+// chat_template_kwargs and a reasoning it would refuse, sampling values it would override, a
+// conversation whose reasoning it would mirror and a max_tokens it would keep — in a spelling of
+// the JSON the proxy's own marshal of the parsed request would not reproduce byte for byte.
+func anotherModelPayload(t *testing.T, routeName string) string {
+	t.Helper()
+	members := map[string]string{
+		"chat completions": `"messages":[{"role":"user","content":"hello"},` +
+			`{"role":"assistant","content":"hi","reasoning_content":"because"}]`,
+		"responses":   `"input":"hello"`,
+		"completions": `"prompt":"hello"`,
+		"tokenize": `"messages":[{"role":"user","content":"hello"},` +
+			`{"role":"assistant","content":"hi","reasoning_content":"because"}]`,
+	}
+	routeMember, covered := members[routeName]
+	if !covered {
+		t.Fatalf("the route %q has no request body of its own here", routeName)
+	}
+	return `{"model": "Qwen/Qwen3-8B", "reasoning_effort":"bogus", "enable_thinking":true,` +
+		` "thinking":true, "chat_template_kwargs":"not-an-object", "reasoning":"not-an-object",` +
+		` "temperature":0.3, "top_p":0.1, "max_tokens": 16, "stream":false, "user":"u-1",` +
+		` "metadata":{"tags":["a",2,true]}, ` + routeMember + `}`
+}
+
+// TestNonVirtualModelPassthrough covers the request of a model the proxy does not serve, on all
+// four fixed JSON POST routes: the backend receives the very bytes the client sent, with the
+// envelope of the route — the target's Host, the hop-by-hop headers removed and an identity
+// encoding asked for — and nothing is swapped, written, mirrored or refused.
+func TestNonVirtualModelPassthrough(t *testing.T) {
+	for _, route := range jsonRoutes() {
+		t.Run(route.name, func(t *testing.T) {
+			proxy := newJSONProxy(t, testConfig(), http.StatusOK, `{"id":"1"}`)
+			payload := anotherModelPayload(t, route.name)
+			headers := http.Header{
+				"Accept-Encoding": []string{"gzip"},
+				"Connection":      []string{"X-Hop"},
+				"X-Hop":           []string{"dropped"},
+				"X-Keep":          []string{"kept"},
+			}
+			rec := proxy.send(t, route.handler(proxy), http.MethodPost, route.path,
+				strings.NewReader(payload), headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+			}
+			proxy.assertBackendRequestCount(t, 1)
+			received := proxy.backend.last(t)
+			if got := string(received.Body); got != payload {
+				t.Errorf("backend body:\nwant %q\ngot  %q", payload, got)
+			}
+			if want := proxy.target.Host; received.Host != want {
+				t.Errorf("Host: want the target host %q, got %q", want, received.Host)
+			}
+			if got := received.Header.Get("Accept-Encoding"); got != "identity" {
+				t.Errorf("Accept-Encoding: want identity, got %q", got)
+			}
+			if got := received.Header.Get("X-Hop"); got != "" {
+				t.Errorf("X-Hop: want the Connection-nominated header removed, got %q", got)
+			}
+			if got := received.Header.Get("X-Keep"); got != "kept" {
+				t.Errorf("X-Keep: want the client header kept, got %q", got)
+			}
+		})
+	}
+
+	// The transport failure statuses of the route are those of any other request it forwards.
+	t.Run("a refused connection answers 502", func(t *testing.T) {
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				proxy := newClientProxy(t, testConfig(), &http.Client{}, refusedTarget(t))
+				rec := proxy.postRaw(t, route.handler(proxy), route.path,
+					anotherModelPayload(t, route.name))
+				if rec.Code != http.StatusBadGateway {
+					t.Errorf("status: want 502, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
 }
 
 // TestMalformedBodyRejected covers the rejected request bodies: anything that is not a
