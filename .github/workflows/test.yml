@@ -1,0 +1,34 @@
+# The tests a tag has to pass before anything of it is published: the CI workflow (the container
+# image) and the release workflow (the draft and its zips) both call this one, so that neither
+# publishes what the other refuses.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        # The lines of Go something is built with: 1.26 the container image (Dockerfile), and the
+        # oldest go.mod accepts, 1.27 the zips (GO_LINE in release.yml).
+        go: ["1.26", "1.27"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+          cache: false
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -v ./...

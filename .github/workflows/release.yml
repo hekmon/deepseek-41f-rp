@@ -22,25 +22,10 @@ env:
   GO_LINE: "1.27"
 
 jobs:
-  # The CI workflow tests the tag as well, with the Go of go.mod, but a workflow cannot wait for
-  # another: the draft waits for this job, which tests with the Go the zips are built with.
+  # the tests the container image waits for as well
   test:
     name: Test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_LINE }}
-          check-latest: true
-          cache: false
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test -race ./...
+    uses: ./.github/workflows/test.yml
 
   build:
     name: Build the zips
