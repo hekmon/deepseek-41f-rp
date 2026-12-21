@@ -164,7 +164,7 @@ func TestUnknownModelRejected(t *testing.T) {
 	}
 }
 
-// routeRequestBodies returns, for each of the four JSON POST routes, the body it carries a
+// routeRequestBody returns, for each of the four JSON POST routes, the body it carries a
 // model member in. A route the table leaves out fails the test that asks for it, so that a
 // renamed or new route cannot drop out of a test unnoticed.
 func routeRequestBody(t *testing.T, routeName string) map[string]any {

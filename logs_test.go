@@ -512,6 +512,13 @@ func TestHandlerLogEvents(t *testing.T) {
 				wantLog:   []string{"level=WARN", `msg="unsupported model"`, "model=" + testServedModel},
 				wantNoLog: []string{"requested_model="},
 			},
+			{
+				name:     "a model that is not a JSON string on tokenize",
+				path:     "/tokenize",
+				body:     `{"model":42,"prompt":"hello"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="tokenize request received with a non-string model name"`},
+			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
