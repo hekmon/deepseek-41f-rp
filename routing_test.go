@@ -369,6 +369,21 @@ func TestModelRoutingClassification(t *testing.T) {
 	})
 }
 
+// TestUnclassifiedRequestIsNotVirtual covers the zero value of the scope the proxy reads from a
+// request body and the zero value of a request carrying it: the virtual-model scope, the one the
+// proxy serves itself out of its own registry, is not either of them, so a request the proxy has
+// not classified cannot reach the virtual path.
+func TestUnclassifiedRequestIsNotVirtual(t *testing.T) {
+	if scope := modelScope(0); scope == scopeVirtual {
+		t.Errorf("the zero modelScope: want anything but the virtual-model scope, got %v", scope)
+	}
+	var request modelRequest
+	if request.scope == scopeVirtual {
+		t.Errorf("the scope of a zero modelRequest: want anything but the virtual-model scope, got %v",
+			request.scope)
+	}
+}
+
 // anotherModelPayload returns the raw request body of the route named route, naming a model the
 // proxy does not serve. It carries the members the proxy would reject, rewrite or strip on a
 // virtual model — a reasoning effort and two thinking switches it would remove, a

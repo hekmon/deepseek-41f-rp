@@ -14,18 +14,20 @@ import (
 type modelScope int
 
 const (
+	// scopeInvalidModel is a request whose model member is missing, is not a JSON string, or
+	// is an empty string where the route fills no served model in. It is the zero scope, so
+	// that a request the proxy has not classified reads as refused rather than as a
+	// virtual-model request, the one scope the proxy serves out of its own registry.
+	scopeInvalidModel modelScope = iota
 	// scopeVirtual is a request naming a defined virtual model: the proxy serves it itself,
 	// swapping the model name for the served one and applying that model's transforms.
-	scopeVirtual modelScope = iota
+	scopeVirtual
 	// scopePassthrough is a request naming any other model: the proxy forwards it unchanged
 	// and relays the answer unchanged, and the backend decides what that name is.
 	scopePassthrough
 	// scopeServedFill is a request naming no model of its own: the proxy names the served
 	// model for it.
 	scopeServedFill
-	// scopeInvalidModel is a request whose model member is missing, is not a JSON string, or
-	// is an empty string where the route fills no served model in.
-	scopeInvalidModel
 	// scopeServedModelName is a request naming the served model itself: the proxy refuses it
 	// rather than serve a DeepSeek model under a name it cannot tell from a backend model.
 	scopeServedModelName

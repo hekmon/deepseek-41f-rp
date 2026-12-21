@@ -504,7 +504,8 @@ func TestHandlerLogEvents(t *testing.T) {
 				path:     "/tokenize",
 				body:     `{"model":"` + testServedModel + `","prompt":"hello"}`,
 				wantCode: http.StatusBadRequest,
-				wantLog:  []string{"level=WARN", `msg="tokenize request received with an invalid model name"`},
+				wantLog: []string{"level=WARN", `msg="unsupported model"`,
+					"requested_model=" + testServedModel, "served_model=" + testServedModel},
 			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
