@@ -99,13 +99,19 @@ func newHTTPClient() (*http.Client, error) {
 // global of the process, and a bare http.Transport loses the defaults (proxy from the environment,
 // dial and handshake timeouts, expect-continue timeout, idle connections, HTTP/2 attempt). It has
 // no timeout: LLM inference duration is client-dependent, and a client disconnect cancels the
-// request upstream.
+// request upstream. It follows no redirect: one is the backend's answer, relayed like any other,
+// and following it would turn a POST into a GET and send the client's headers to another host.
 func newHTTPClientFrom(defaultTransport http.RoundTripper) (*http.Client, error) {
 	transport, ok := defaultTransport.(*http.Transport)
 	if !ok {
 		return nil, errors.New("the default HTTP transport was replaced")
 	}
-	return &http.Client{Transport: transport.Clone()}, nil
+	return &http.Client{
+		Transport: transport.Clone(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
 }
 
 func main() {
