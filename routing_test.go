@@ -1,7 +1,9 @@
 package main
 
 import (
+	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -449,6 +451,59 @@ func TestNonVirtualModelPassthrough(t *testing.T) {
 			}
 		})
 	}
+
+	// A forwarded request is asked of the backend at the route's own literal path, joined to
+	// the target base path the proxy serves with, as any other request of the route is: what
+	// the model it names costs the path nothing.
+	t.Run("the backend path of a forwarded request", func(t *testing.T) {
+		for _, base := range targetBasePaths() {
+			for _, route := range jsonRoutes() {
+				t.Run(base.raw+"/"+route.name, func(t *testing.T) {
+					backend := newTestBackend(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
+					proxy := newTestProxy(t, testConfig(), backend)
+					target, err := url.Parse(backend.server.URL + base.raw)
+					if err != nil {
+						t.Fatalf("parse the fake backend URL: %v", err)
+					}
+					proxy.target = target
+					rec := proxy.send(t, route.handler(proxy), http.MethodPost, route.path,
+						strings.NewReader(anotherModelPayload(t, route.name)), nil)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+					}
+					assertBackendPath(t, backend.last(t), base.cleaned+route.path)
+				})
+			}
+		}
+	})
+
+	// The request limit of the proxy is the size of the body it reads, whatever model the
+	// body names: a forwarded request whose body is over the 100 MiB cap is refused with 413
+	// and reaches no backend. The body is the route's own, padded to over the cap so that the
+	// size alone decides, and the transport counts the bytes it is handed rather than a test
+	// moving 100 MiB over a loopback socket.
+	t.Run("a forwarded request over the request limit", func(t *testing.T) {
+		if limit := defaultBodyLimits().request; limit != maxRequestBodySize {
+			t.Fatalf("the request limit: want %d bytes, got %d bytes", maxRequestBodySize, limit)
+		}
+		for _, route := range jsonRoutes() {
+			t.Run(route.name, func(t *testing.T) {
+				transport := &countingTransport{}
+				proxy := newClientProxy(t, testConfig(), &http.Client{Transport: transport}, "http://backend.test")
+				body := io.MultiReader(
+					strings.NewReader(anotherModelPayload(t, route.name)),
+					&repeatingReader{remaining: maxRequestBodySize, fill: ' '},
+				)
+				rec := proxy.send(t, route.handler(proxy), http.MethodPost, route.path, body, nil)
+				if rec.Code != http.StatusRequestEntityTooLarge {
+					t.Errorf("status: want 413, got %d (body %s)", rec.Code, rec.Body.String())
+				}
+				if got := transport.counted(); got != 0 {
+					t.Errorf("the backend would receive %d body bytes, want none", got)
+				}
+			})
+		}
+	})
 
 	// The transport failure statuses of the route are those of any other request it forwards.
 	t.Run("a refused connection answers 502", func(t *testing.T) {

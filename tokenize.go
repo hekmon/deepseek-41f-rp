@@ -29,14 +29,10 @@ func readTokenizeRequest(w http.ResponseWriter, r *http.Request, cfg Config, pro
 		httpError(ctx, w, http.StatusBadRequest, logger)
 		return modelRequest{}, false
 	case scopeServedModelName:
-		// The client named the served model itself: the warning names the model the body
-		// carries and the served model it was refused against, worded as the three completion
-		// routes word their own refusal.
-		requestedModel, _ := data["model"].(string)
-		logger.Warn("unsupported model",
-			slog.String("requested_model", requestedModel),
-			slog.String("served_model", cfg.ServedModelName),
-		)
+		// A virtual model name is served first, so a request here named the served model
+		// itself: it is refused with the warning the three completion routes write for the
+		// same refusal, naming the model in the one field they name it in.
+		logger.Warn("unsupported model", slog.String("model", cfg.ServedModelName))
 		httpError(ctx, w, http.StatusBadRequest, logger)
 		return modelRequest{}, false
 	}

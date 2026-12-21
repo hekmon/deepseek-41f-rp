@@ -469,6 +469,9 @@ func TestHandlerLogEvents(t *testing.T) {
 			limit    int64
 			wantCode int
 			wantLog  []string
+			// wantNoLog holds parts no line of the logs may carry: a line carrying one of
+			// them says something the line already says in another field.
+			wantNoLog []string
 		}{
 			{
 				name:     "a body over the limit",
@@ -504,8 +507,10 @@ func TestHandlerLogEvents(t *testing.T) {
 				path:     "/tokenize",
 				body:     `{"model":"` + testServedModel + `","prompt":"hello"}`,
 				wantCode: http.StatusBadRequest,
-				wantLog: []string{"level=WARN", `msg="unsupported model"`,
-					"requested_model=" + testServedModel, "served_model=" + testServedModel},
+				// The refusal names the served model in the one field the completion routes
+				// name it in, and carries no second copy of the same name.
+				wantLog:   []string{"level=WARN", `msg="unsupported model"`, "model=" + testServedModel},
+				wantNoLog: []string{"requested_model="},
 			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
@@ -518,6 +523,11 @@ func TestHandlerLogEvents(t *testing.T) {
 					t.Fatalf("status: want %d, got %d (body %s)", tt.wantCode, rec.Code, rec.Body.String())
 				}
 				hasLine(t, logs, tt.wantLog...)
+				for _, part := range tt.wantNoLog {
+					if strings.Contains(logs.String(), part) {
+						t.Errorf("logs: want no %q in any line, got:\n%s", part, logs)
+					}
+				}
 				if strings.Contains(logs.String(), "level=ERROR") {
 					t.Errorf("logs: want no error level for a request the client sent wrong, got:\n%s", logs)
 				}
