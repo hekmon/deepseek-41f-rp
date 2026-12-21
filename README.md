@@ -14,7 +14,7 @@ Optionally, `--enable-extended-models` also publishes the effort levels and the 
 - **Reasoning off on request** — `none`, `chat`, or, with `--enable-extended-models`, the `<prefix>-instruct` model.
 - **Preset model names** (`--enable-extended-models`) for clients that cannot send a reasoning effort at all.
 - **One backend, all the OpenAI-compatible routes** — Chat Completions, Responses, Completions, Tokenize and Models, with streaming relayed as it arrives.
-- **Other backend models pass through** — a model name that is neither a virtual model nor the served model name is forwarded to the backend unchanged, and its answer comes back as the backend sent it; the served model name itself is refused with HTTP 400.
+- **Other backend models pass through** — a non-empty model name that is neither a virtual model nor the served model name is forwarded to the backend unchanged, and its answer comes back as the backend sent it; the served model name itself is refused with HTTP 400, and an absent or empty `model` is never forwarded: the three completion routes answer it with HTTP 400, and `/tokenize` fills the served model name in instead.
 - **The model name you asked for** in every response and every streamed chunk of a virtual model.
 - **Reasoning text in both fields** — `reasoning_content` and `reasoning` — so a client finds it whichever it reads.
 - **DeepSeek's recommended sampling values** applied automatically.
@@ -206,7 +206,7 @@ A preset model always uses its own reasoning effort: a value the client sends is
 
 ## Other Backend Models
 
-A `model` name the proxy does not serve is yours to send: it reaches the backend exactly as you sent it. On `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions` and `POST /tokenize`, a name that is neither a virtual model ([Virtual Models](#virtual-models)) nor the served model name is forwarded unchanged — the model name, and every effort, thinking, sampling, `chat_template_kwargs`, `reasoning` and message member with it — and the backend's answer comes back unchanged too: its status, its headers and its body, streamed as the backend sends it, with no model name rewritten, no reasoning mirrored and no size cap.
+A `model` name the proxy does not serve is yours to send: a non-empty one reaches the backend exactly as you sent it. On `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/completions` and `POST /tokenize`, a non-empty name that is neither a virtual model ([Virtual Models](#virtual-models)) nor the served model name is forwarded unchanged — the model name, and every effort, thinking, sampling, `chat_template_kwargs`, `reasoning` and message member with it — and the backend's answer comes back unchanged too: its status, its headers and its body, streamed as the backend sends it, with no model name rewritten, no reasoning mirrored and no size cap. The served model name itself, and a `model` that is missing, empty or not a JSON string, are not forwarded: they are the two cases listed below.
 
 The backend is the authority on such a name. The proxy keeps no list of the models its backend serves and caches nothing of it, so a name the backend does not know comes back as the backend's own error.
 
