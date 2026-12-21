@@ -205,6 +205,29 @@ func TestCommand(t *testing.T) {
 		}
 	})
 
+	// What is left after the flags is refused: a boolean flag takes no separate value, so the
+	// "false" of --flag false would otherwise be dropped and the flag turned on.
+	t.Run("arguments that are not flags are refused", func(t *testing.T) {
+		service := []string{"--served-model", "deepseek-ai/DeepSeek-V4.1-Flash"}
+		for _, args := range [][]string{
+			{"--enforce-sampling-params", "false"},
+			{"stray"},
+			{"stray", "--port", "9100"},
+			{"--", "--port", "9100"},
+			{"http://user:hunter2@backend.test"},
+		} {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				_, err := loadConfig(append(append([]string{}, service...), args...), noEnv)
+				if err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+					t.Fatalf("want the stray argument refused, got %v", err)
+				}
+				if strings.Contains(err.Error(), "hunter2") {
+					t.Errorf("want the argument not repeated, got %v", err)
+				}
+			})
+		}
+	})
+
 	t.Run("both spellings of every flag load the same configuration", func(t *testing.T) {
 		const servedModel = "deepseek-ai/DeepSeek-V4.1-Flash"
 		values := []string{

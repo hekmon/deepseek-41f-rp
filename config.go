@@ -247,9 +247,15 @@ func configFlags(getenv func(string) (string, bool)) ([]cli.Flag, map[string]*en
 // or holds what its type cannot read; a flag left out takes the value of its environment
 // variable as its default, and the compiled default when that variable does not exist. An
 // integer or boolean variable that is empty or unparseable is an error, and the configuration
-// is validated before it is returned.
+// is validated before it is returned. An argument that is not a flag is an error as well.
 func configFromCommand(cmd *cli.Command, sources map[string]*envDefault) (Config, error) {
 	var cfg Config
+	// Every setting is a flag, and a boolean flag takes no separate value: the "false" of
+	// --flag false is left here with the flag turned on. The argument is not repeated, as it may
+	// be a target carrying credentials.
+	if cmd.Args().Present() {
+		return cfg, errors.New("unexpected argument that is not a flag (a boolean flag takes its value as --flag=false)")
+	}
 	// A string flag needs nothing more than the command: urfave/cli has already resolved it
 	// from the command line, then the environment source, then the compiled default, and an
 	// environment value is taken literally, the empty string included.

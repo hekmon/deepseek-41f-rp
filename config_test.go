@@ -292,10 +292,11 @@ func TestConfigLoad(t *testing.T) {
 		}
 	})
 
-	// A flag token consumed as another flag's value, or appearing after --, is not a flag the
-	// command line gives: the value it spells is the other flag's, and the flag it names is left
-	// out, to its environment variable or its compiled default. Each case names the served model
-	// the command line reads, which is the flag token when one was taken as its value.
+	// A flag token consumed as another flag's value is not a flag the command line gives: the
+	// value it spells is the other flag's, and the flag it names is left out, to its environment
+	// variable or its compiled default. Each case names the served model the command line reads,
+	// which is the flag token taken as its value. A flag token after -- is no flag either, and is
+	// refused with the other stray arguments (see TestCommand).
 	t.Run("arguments that are not a flag", func(t *testing.T) {
 		for _, tt := range []struct {
 			name string
@@ -307,11 +308,6 @@ func TestConfigLoad(t *testing.T) {
 				name:            "a flag token consumed as the value of the previous flag",
 				args:            []string{"--served-model", "--port"},
 				wantServedModel: "--port",
-			},
-			{
-				name:            "a flag token after --",
-				args:            []string{"--served-model", servedModel, "--", "--port", "9100"},
-				wantServedModel: servedModel,
 			},
 		} {
 			for _, env := range []struct {
