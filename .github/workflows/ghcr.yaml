@@ -60,7 +60,7 @@ jobs:
           REPOSITORY: ${{ github.repository_owner }}/deepseek-41f-rp
           IMAGE_TAG: ${{ github.ref_name }}
         run: |
-          docker build -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" .
+          docker build --build-arg version="$IMAGE_TAG" -t "$REGISTRY/$REPOSITORY:$IMAGE_TAG" .
           docker push "$REGISTRY/$REPOSITORY:$IMAGE_TAG"
 
       # :latest follows the stable releases only: the tag filter above admits the semver versions,

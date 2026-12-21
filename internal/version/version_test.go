@@ -64,3 +64,26 @@ func TestVersion(t *testing.T) {
 		t.Errorf("String() = %q, want %q", got, wantString)
 	}
 }
+
+// TestModuleVersion guards which version a build reports: the one Go stamped, and the one given to
+// the build only when Go stamped none.
+func TestModuleVersion(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		stamped string
+		release string
+		want    string
+	}{
+		{name: "stamped", stamped: "v1.2.3", want: "v1.2.3"},
+		{name: "stamped and given", stamped: "v1.2.3+dirty", release: "v1.2.3", want: "v1.2.3+dirty"},
+		{name: "not stamped, given", stamped: "(devel)", release: "v1.2.3", want: "v1.2.3"},
+		{name: "empty, given", release: "v1.2.3", want: "v1.2.3"},
+		{name: "not stamped, not given", stamped: "(devel)", want: "(devel)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := moduleVersion(tt.stamped, tt.release); got != tt.want {
+				t.Errorf("moduleVersion(%q, %q) = %q, want %q", tt.stamped, tt.release, got, tt.want)
+			}
+		})
+	}
+}

@@ -8,7 +8,10 @@ FROM ${go_build_image}:${go_build_tag} AS go_build
 RUN mkdir -p /build
 WORKDIR /build
 COPY . /build
-RUN go build -v -trimpath -ldflags "-s -w" -o deepseek-41f-rp .
+# The version the binary reports: the context leaves .git out, so Go has none to stamp. Without it
+# the binary reports (devel).
+ARG version=""
+RUN go build -v -trimpath -ldflags "-s -w -X github.com/hekmon/deepseek-41f-rp/internal/version.release=${version}" -o deepseek-41f-rp .
 
 FROM ${app_image}:${app_tag}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
