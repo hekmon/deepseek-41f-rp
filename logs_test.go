@@ -503,6 +503,27 @@ func TestHandlerLogEvents(t *testing.T) {
 				wantLog:  []string{"level=WARN", `msg="invalid reasoning effort"`},
 			},
 			{
+				name:     "a chat_template_kwargs the proxy cannot read",
+				path:     "/v1/chat/completions",
+				body:     `{"model":"` + testPrefix + `","messages":[],"chat_template_kwargs":"not-an-object"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="invalid chat_template_kwargs"`},
+			},
+			{
+				name:     "a chat_template_kwargs the proxy cannot read on responses",
+				path:     "/v1/responses",
+				body:     `{"model":"` + testPrefix + `","input":"hello","chat_template_kwargs":"not-an-object"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="invalid chat_template_kwargs"`},
+			},
+			{
+				name:     "a chat_template_kwargs the proxy cannot read on tokenize",
+				path:     "/tokenize",
+				body:     `{"model":"` + testPrefix + `","messages":[],"chat_template_kwargs":"not-an-object"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="invalid chat_template_kwargs"`},
+			},
+			{
 				name:     "the served model name itself on tokenize",
 				path:     "/tokenize",
 				body:     `{"model":"` + testServedModel + `","prompt":"hello"}`,
@@ -561,6 +582,44 @@ func TestHandlerLogEvents(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	// A backend answer the proxy relays as it came is logged at the warning level too, so an
+	// operator sees the backend's error status or the model list that has no served entry to
+	// build the virtual models from.
+	t.Run("a backend answer relayed as it came is a warning", func(t *testing.T) {
+		errorBody := `{"error":"backend exploded"}`
+		proxy, logs := loggingProxy(t, jsonResponder(http.StatusBadGateway, errorBody, nil))
+		if rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+			map[string]any{"model": testPrefix, "messages": []any{}}); rec.Code != http.StatusBadGateway {
+			t.Fatalf("status: want %d, got %d (body %s)", http.StatusBadGateway, rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=WARN", `msg="backend returned an error, relaying it as it is"`,
+			"status=502")
+
+		proxy, logs = loggingProxy(t, jsonResponder(http.StatusBadGateway, errorBody, nil))
+		if rec := proxy.post(t, proxy.chat(), "/v1/chat/completions",
+			map[string]any{"model": testPrefix, "messages": []any{}, "stream": true}); rec.Code != http.StatusBadGateway {
+			t.Fatalf("status: want %d, got %d (body %s)", http.StatusBadGateway, rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=WARN",
+			`msg="backend returned an error for a streaming request, relaying it as it is"`,
+			"status=502")
+
+		proxy, logs = loggingProxy(t, jsonResponder(http.StatusOK, `{"data":[]}`, nil))
+		if rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=WARN", `msg="no reference list in backend response, relaying it as it is"`)
+
+		proxy, logs = loggingProxy(t, jsonResponder(http.StatusOK,
+			`{"data":[{"id":"another-backend-model"}]}`, nil))
+		if rec := proxy.send(t, proxy.models(), http.MethodGet, "/v1/models", nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("status: want 200, got %d (body %s)", rec.Code, rec.Body.String())
+		}
+		hasLine(t, logs, "level=WARN",
+			`msg="backend is not serving expected model, relaying its list as it is"`,
+			"expected="+testServedModel)
 	})
 
 	t.Run("a streaming event rewrite", func(t *testing.T) {
