@@ -815,7 +815,7 @@ func TestStreamingBodyReadFailure(t *testing.T) {
 			// The handlers expect the request ID the httplog middleware sets.
 			req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
 			rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
-			route.handler(proxy).ServeHTTP(rec, req)
+			serveAborted(t, route.handler(proxy), rec, req)
 			if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
 				t.Errorf("statuses written: want only the 200 the stream started with, got %v", rec.statuses)
 			}
@@ -845,7 +845,7 @@ func TestStreamingEventInFailedRead(t *testing.T) {
 	// The handlers expect the request ID the httplog middleware sets.
 	req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
 	rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
-	proxy.chat().ServeHTTP(rec, req)
+	serveAborted(t, proxy.chat(), rec, req)
 
 	if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
 		t.Errorf("statuses written: want only the 200 the stream started with, got %v", rec.statuses)
@@ -1069,7 +1069,7 @@ func TestNonVirtualModelResponsePassthrough(t *testing.T) {
 				// The handlers expect the request ID the httplog middleware sets.
 				req = req.WithContext(context.WithValue(req.Context(), httplog.ReqIDKey, uint64(1)))
 				rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
-				route.handler(proxy).ServeHTTP(rec, req)
+				serveAborted(t, route.handler(proxy), rec, req)
 				if len(rec.statuses) != 1 || rec.statuses[0] != http.StatusOK {
 					t.Errorf("statuses written: want only the 200 the answer started with, got %v", rec.statuses)
 				}
@@ -1244,7 +1244,8 @@ func TestPassthroughUpstreamFailure(t *testing.T) {
 		proxy := newClientProxy(t, testConfig(), client, "http://backend.test")
 		logs := &syncBuffer{}
 		proxy.logsTo(logs, slog.LevelError)
-		rec := proxy.send(t, proxy.mux(), http.MethodGet, "/custom/path", nil, nil)
+		rec := httptest.NewRecorder()
+		serveAborted(t, proxy.mux(), rec, httptest.NewRequest(http.MethodGet, "/custom/path", nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("status: want the backend status 200, got %d", rec.Code)
 		}

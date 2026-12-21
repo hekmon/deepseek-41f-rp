@@ -337,7 +337,8 @@ func relayBody(w http.ResponseWriter, resp *http.Response, body []byte, logger *
 
 // relayStream writes a backend response to the client as it arrives, with its status and
 // its headers with hop-by-hop headers removed, flushing what it wrote after every read: the
-// response reaches the client as the backend sends it, whatever its Content-Type.
+// response reaches the client as the backend sends it, whatever its Content-Type. A response the
+// backend cuts short is aborted (see abortResponse).
 func relayStream(w http.ResponseWriter, resp *http.Response, logger *slog.Logger) {
 	copyHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
@@ -354,6 +355,7 @@ func relayStream(w http.ResponseWriter, resp *http.Response, logger *slog.Logger
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
 				logger.Error("failed to write response", slog.String("error", readErr.Error()))
+				abortResponse(w)
 			}
 			return
 		}
@@ -367,6 +369,16 @@ func flushResponse(w http.ResponseWriter) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// abortResponse ends a response the proxy started and cannot complete, by cutting the connection of
+// the client (or resetting its HTTP/2 stream): a handler that returns ends its response as a
+// complete one, and the client could not tell the answer was cut short. What was written is flushed
+// first, the status and the headers included when nothing followed them. It does not return: the
+// panic is the one net/http recovers without logging it, once the deferred calls ran.
+func abortResponse(w http.ResponseWriter) {
+	flushResponse(w)
+	panic(http.ErrAbortHandler)
 }
 
 // relayJSONResponse writes a backend response of the completion routes to the client. Errors
@@ -401,6 +413,7 @@ func relayJSONResponse(ctx context.Context, w http.ResponseWriter, outResp *http
 		w.WriteHeader(outResp.StatusCode)
 		if err := streamResponse(w, outResp.Body, rewriteEvent); err != nil {
 			logger.Error("failed to stream response", slog.String("error", err.Error()))
+			abortResponse(w)
 		}
 		return
 	}
