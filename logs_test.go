@@ -519,6 +519,27 @@ func TestHandlerLogEvents(t *testing.T) {
 				wantCode: http.StatusBadRequest,
 				wantLog:  []string{"level=WARN", `msg="tokenize request received with a non-string model name"`},
 			},
+			{
+				name:     "a missing model on chat completions",
+				path:     "/v1/chat/completions",
+				body:     `{"messages":[]}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="missing or invalid model in request body"`},
+			},
+			{
+				name:     "a model that is not a JSON string on responses",
+				path:     "/v1/responses",
+				body:     `{"model":42,"input":"hello"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="missing or invalid model in request body"`},
+			},
+			{
+				name:     "an empty model on completions",
+				path:     "/v1/completions",
+				body:     `{"model":"","prompt":"hello"}`,
+				wantCode: http.StatusBadRequest,
+				wantLog:  []string{"level=WARN", `msg="missing or invalid model in request body"`},
+			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				proxy, logs := loggingProxy(t, jsonResponder(http.StatusOK, `{"id":"1"}`, nil))
