@@ -217,7 +217,7 @@ Two names are not forwarded:
 - **The served model name itself** (`--served-model`) is answered with HTTP 400 on all four routes. The proxy serves that model under its virtual names — ask for `<prefix>`, or for a preset name — and the backend's own name for it is not an alias of them. The one exception is a served model name that is itself a virtual model name: a virtual model name is recognized first, so a `--served-model` equal to the prefix, or to a preset name with `--enable-extended-models`, is served as that virtual model and not refused.
 - **A `model` that is missing, empty or not a JSON string** is answered with HTTP 400 on Chat Completions, Responses and Completions, and nothing reaches the backend. `/tokenize` fills the served model in for an absent or empty `model` instead, and answers HTTP 400 for a `model` that is present and is not a JSON string ([Token Counting](#token-counting)).
 
-A backend model whose id happens to be one of the virtual model names is not reachable through that name: the virtual model wins and the proxy serves the request itself. With `--enable-extended-models` off, a preset name such as `<prefix>-thinking-low` is not a virtual model either, so the backend decides what it is.
+A backend model whose id happens to be one of the virtual model names is not reachable through that name: the virtual model wins and the proxy serves the request itself. With `--enable-extended-models` off, a preset name such as `<prefix>-thinking-low` is not a virtual model either, so the proxy forwards it to the backend, which decides what it is — unless the same string is your `--served-model`, which is answered with HTTP 400 on all four routes.
 
 ## Reasoning Effort
 
